@@ -6,11 +6,11 @@ When an interactive agent session opens or reopens, the `agent.open.before` hook
 
 Templates support dynamic placeholders:
 
-- `{{profile:<slot>}}` resolves a bound Paseo agent profile on the daemon host (matching by profile ID first and by profile name as a fallback across synced hosts) and expands its `provider/model`, `modeId`, `thinkingOptionId`, and `features` directly into ready-to-use `create_agent` parameters.
+- `{{profile:<slot>}}` resolves a bound Paseo agent profile on the daemon host (matching by profile ID first and by profile name as a fallback across synced hosts) and expands its `provider/model`, `modeId`, `thinkingOptionId`, `features`, and optional `notes` directly into ready-to-use `create_agent` parameters.
 - `{{var:<key>}}` substitutes configurable lists or constraints stored alongside the policy so you can adjust delegated tasks without rewriting the prompt body.
 - `{{agent.provider}}`, `{{agent.cwd}}`, `{{agent.workspaceId}}`, and `{{agent.id}}` expose session context.
 
-The default starter policy (`delegate-long-monitors`) targets `better-paseo-antigravity` and `antigravity` root sessions only. It keeps fast shell commands and built-in parallel subagents (`invoke_subagent`, `run_workflow`) untouched while instructing the agent to hand off external blocking polling or long-running monitoring tasks to an independent Paseo subagent via `create_agent` (`notifyOnFinish: true`) and finish its turn immediately so user follow-up messages do not cancel running work.
+The plugin ships with model-agnostic role presets so you can bind different Paseo profiles without hardcoding model names in prompts: `delegate-long-monitors` (`{{profile:monitor}}`, enabled by default for `better-paseo-antigravity` and `antigravity` root sessions) hands off external blocking polling to independent Paseo subagents (`notifyOnFinish: true`) and ends the turn immediately while leaving fast commands and built-in parallel subagents (`invoke_subagent`, `run_workflow`) untouched; `delegate-routine-chores` (`{{profile:chore}}`) offloads noisy, time-consuming read-only investigations, log triage, and cross-repo inventories; `delegate-independent-review` (`{{profile:reviewer}}`) provides low-noise, read-only cross-model code review and root-cause diagnosis on request or before major handoffs; and `custom-behavior-policy` covers general workspace rules.
 
 For sessions that are already open, any policy can also be attached to a single turn through the composer's `+` attachment menu, the `Policies` composer control, or `/policies <policy-id>`.
 

@@ -1,6 +1,6 @@
 {
   "name": "paseo-agent-policies",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Composable behavioral policy and prompt injector for Paseo agents with server-side Profile expansion, non-interrupting monitor delegation, and mid-session policy attachments.",

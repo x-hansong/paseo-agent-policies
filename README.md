@@ -3,8 +3,12 @@
 Composable behavioral policy & prompt injector for Paseo (`>=0.18.0`), supporting:
 
 1. **Silent conditional System Prompt injection (`agent.open.before`)** — match rules by provider (`better-paseo-antigravity`, `claude`, `codex`, `*`, …), workspace path patterns (`afu-memory`, `*/video-*`, `!*/tmp/*`), and hierarchy (`root-only` / `subagents-only` / `all`).
-2. **Server-side Paseo Profile pre-expansion (`{{profile:<slot>}}`)** — bind any Paseo Profile in the UI; the server resolves `provider/model`, `modeId`, `thinkingOptionId`, and `features` (with cross-host profile-name fallback for `paseo-fleet-sync`) directly into `create_agent` instructions so the main agent needs zero `list_profiles` calls.
-3. **Orthogonal non-interrupting monitor delegation for Antigravity (`agy acp`)** — ships with a built-in `delegate-long-monitors` starter policy that preserves `agy`'s native concurrent `invoke_subagent` / `run_workflow` for exploration, review, and coding while delegating blocking wait/polling loops (ODPS/Dataphin queries, GPU/Colab jobs, CI waits) to independent Paseo subagents (`notifyOnFinish: true`) so the main turn ends immediately (`idle`).
+2. **Server-side Paseo Profile pre-expansion (`{{profile:<slot>}}`)** — bind any Paseo Profile in the UI; the server resolves `provider/model`, `modeId`, `thinkingOptionId`, `features`, and optional Profile `notes` (with cross-host profile-name fallback for `paseo-fleet-sync`) directly into `create_agent` instructions so the main agent needs zero `list_profiles` calls.
+3. **Model-agnostic starter presets** — ships with 4 composable presets:
+   - `delegate-long-monitors` (`{{profile:monitor}}`): non-interrupting monitor delegation for Antigravity (`agy acp`) that preserves native concurrent `invoke_subagent` / `run_workflow` while delegating blocking polling loops to independent Paseo subagents (`notifyOnFinish: true`) and ending the turn immediately.
+   - `delegate-routine-chores` (`{{profile:chore}}`): read-only delegation for high-noise or batch mechanical chores (log analysis, full test-matrix triage, external research, cross-repo inventories) so the primary session stays focused on design and core implementation.
+   - `delegate-independent-review` (`{{profile:reviewer}}`): low-noise cross-model read-only Code Review and root-cause diagnosis triggered only on explicit request, major milestone handoff, or repeated fix failures.
+   - `custom-behavior-policy`: general workspace and behavioral guardrails.
 4. **Dual-mode Composer integration**:
    - **New / Draft session**: `Policies` composer control sets per-session overrides (`agent.metadata["paseo-agent-policies.overrides"]`) before Turn 1 opens.
    - **Already-open session**: `Policies` composer control, `+ → Agent policy` attachment source, and `/policies <policy-id>` attach any server-rendered policy directly to the current turn.

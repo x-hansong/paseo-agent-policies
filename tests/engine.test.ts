@@ -10,7 +10,10 @@ import {
 } from "../shared/contracts.ts";
 import {
   DEFAULT_AGENT_POLICIES_SETTINGS,
+  DEFAULT_INDEPENDENT_REVIEW_POLICY,
   DEFAULT_MONITOR_DELEGATION_POLICY,
+  DEFAULT_ROUTINE_CHORES_POLICY,
+  POLICY_PRESETS,
   agentPoliciesSettingsSchema,
 } from "../shared/settings.ts";
 import {
@@ -480,4 +483,100 @@ test("local host overrides persist cleanly, prune empty entries, and enforce 3-t
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("profile pre-expansion includes normalized notes when present and omits when empty", () => {
+  const longNote = `${"A".repeat(450)} tail`;
+  const profilesWithNotes: HostAgentProfile[] = [
+    {
+      id: "prof_reviewer",
+      name: "Astra",
+      provider: "codex",
+      model: "gpt-6.2-astra",
+      modeId: "full-access",
+      thinkingOptionId: "medium",
+      notes: "  只读审查与根因诊断。\n  成本高，不做日常实现。 ",
+    },
+    {
+      id: "prof_long_note",
+      name: "VerboseProfile",
+      provider: "claude",
+      model: "codex/gpt-6.2-sol",
+      notes: longNote,
+    },
+    {
+      id: "prof_no_note",
+      name: "Sol-cc",
+      provider: "claude",
+      model: "codex/gpt-6.2-sol",
+      modeId: "bypassPermissions",
+      notes: "   ",
+    },
+  ];
+
+  const multiPolicySettings = agentPoliciesSettingsSchema.parse({
+    enabled: true,
+    language: "zh-CN",
+    policies: [
+      {
+        ...DEFAULT_MONITOR_DELEGATION_POLICY,
+        bindings: {
+          ...DEFAULT_MONITOR_DELEGATION_POLICY.bindings,
+          profiles: { monitor: { id: "prof_no_note", name: "Sol-cc" } },
+        },
+      },
+      {
+        ...DEFAULT_ROUTINE_CHORES_POLICY,
+        bindings: {
+          ...DEFAULT_ROUTINE_CHORES_POLICY.bindings,
+          profiles: { chore: { id: "prof_long_note", name: "VerboseProfile" } },
+        },
+      },
+      {
+        ...DEFAULT_INDEPENDENT_REVIEW_POLICY,
+        bindings: {
+          ...DEFAULT_INDEPENDENT_REVIEW_POLICY.bindings,
+          profiles: { reviewer: { id: "prof_reviewer", name: "Astra" } },
+        },
+      },
+    ],
+  });
+
+  const evaluated = evaluatePolicies(
+    multiPolicySettings,
+    {
+      agentId: "agent_root_multi",
+      workspaceId: "ws_1",
+      provider: "better-paseo-antigravity",
+      cwd: "/home/hansong/projects/paseo-plugin",
+      isSubagent: false,
+    },
+    profilesWithNotes,
+  );
+
+  assert.equal(evaluated.matchedCount, 3);
+  assert.deepEqual(
+    evaluated.items.map((i) => i.id),
+    ["delegate-long-monitors", "delegate-routine-chores", "delegate-independent-review"],
+  );
+  // Empty/whitespace notes omitted on monitor slot
+  assert.doesNotMatch(evaluated.items[0]?.renderedBody ?? "", /角色说明：/);
+  // Long notes capped cleanly with ellipsis on chore slot
+  assert.match(evaluated.items[1]?.renderedBody ?? "", /角色说明：A+…/);
+  assert.doesNotMatch(evaluated.items[1]?.renderedBody ?? "", /tail/);
+  // Multi-line notes collapsed into single compact line on reviewer slot
+  assert.match(
+    evaluated.items[2]?.renderedBody ?? "",
+    /角色说明：只读审查与根因诊断。 成本高，不做日常实现。/,
+  );
+
+  // Verify preset slots match declarations
+  assert.equal(POLICY_PRESETS.length, 4);
+  const choreSlots = extractTemplateSlots(DEFAULT_ROUTINE_CHORES_POLICY.template);
+  assert.deepEqual(choreSlots.profileSlots, ["chore"]);
+  assert.deepEqual(choreSlots.varKeys, ["chore_scenes", "chore_constraints"]);
+
+  const reviewSlots = extractTemplateSlots(DEFAULT_INDEPENDENT_REVIEW_POLICY.template);
+  assert.deepEqual(reviewSlots.profileSlots, ["reviewer"]);
+  assert.deepEqual(reviewSlots.varKeys, ["review_triggers", "review_constraints"]);
 });

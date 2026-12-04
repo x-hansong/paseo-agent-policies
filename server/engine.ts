@@ -263,6 +263,16 @@ function findMatchingHostProfile(
   };
 }
 
+const MAX_PROFILE_NOTES_CHARS = 400;
+
+function formatProfileNotes(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  if (collapsed.length <= MAX_PROFILE_NOTES_CHARS) return collapsed;
+  return `${collapsed.slice(0, MAX_PROFILE_NOTES_CHARS - 1)}…`;
+}
+
 export function resolveProfileSlot(
   ref: PolicyProfileRef | undefined,
   slotName: string,
@@ -317,6 +327,10 @@ export function resolveProfileSlot(
     lines.push(`  - \`settings\`: \`${JSON.stringify(settingsObj)}\``);
   }
   lines.push(`  - \`notifyOnFinish\`: \`true\``);
+  const profileNotes = formatProfileNotes(p.notes);
+  if (profileNotes) {
+    lines.push(`  - 角色说明：${profileNotes}`);
+  }
 
   return {
     status: "resolved",

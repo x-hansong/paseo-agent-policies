@@ -755,7 +755,7 @@ function PolicyStudioInner({
               }}
             >
               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
-                {t("addPresetSpecialist")}
+                {t("addPresetChores")}
               </Text>
             </Pressable>
 
@@ -763,6 +763,24 @@ function PolicyStudioInner({
               accessibilityRole="button"
               disabled={busy}
               onPress={() => handleAddFromPreset(2)}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: colors.surface2,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                {t("addPresetReview")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => handleAddFromPreset(3)}
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 7,

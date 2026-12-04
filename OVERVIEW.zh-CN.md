@@ -6,11 +6,11 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 
 策略模板支持三类占位符：
 
-- `{{profile:<槽位>}}`：在服务端读取当前主机已配置的 Paseo Profile（优先按 Profile ID 精确匹配，跨主机同步时自动按 Profile 名称兜底匹配），预先展开为可直接传给 `create_agent` 的 `provider`、`settings` 与 `notifyOnFinish: true` 参数，省去模型额外调用 `list_profiles`。
+- `{{profile:<槽位>}}`：在服务端读取当前主机已配置的 Paseo Profile（优先按 Profile ID 精确匹配，跨主机同步时自动按 Profile 名称兜底匹配），预先展开为可直接传给 `create_agent` 的 `provider`、`settings`、`notifyOnFinish: true` 参数以及可选的 Profile `notes`（角色说明），省去模型额外调用 `list_profiles`。
 - `{{var:<变量名>}}`：将常改的耗时场景清单、附加约束拆分为独立可编辑变量，无需频繁改动主模板结构。
 - `{{agent.provider}}`、`{{agent.cwd}}`、`{{agent.workspaceId}}`、`{{agent.id}}`：注入当前会话上下文信息。
 
-插件内置一条开箱即用的「耗时监控委托（防打断）」策略（默认仅对 `better-paseo-antigravity` 与 `antigravity` 的**顶层主 Agent** 生效）：采用正反双向分流，明确保留内置 `invoke_subagent` / `run_workflow`（多文件探索、检索、审查、并行编码）与常规短命令；仅当命中你配置的外部阻塞轮询场景（如 Dataphin/ODPS 查询等待、远端 GPU/训练渲染轮询、CI 等待）时，要求主 Agent 通过 Paseo `create_agent` 派生独立监控子 Agent 并立即结束当前回合（`end_turn`），避免回合挂起导致后续发消息触发 `session/cancel` 强杀任务，同时通过 `root-only` 杜绝子 Agent 递归套娃。
+插件内置 4 套去模型化的角色预设，方便按职责绑定不同 Paseo Profile：默认启用的「耗时监控委托（防打断）」（`delegate-long-monitors` / `{{profile:monitor}}`）仅对 `better-paseo-antigravity` 与 `antigravity` 顶层主 Agent 生效，完整保留内置 `invoke_subagent` / `run_workflow` 与常规短命令，仅将外部阻塞轮询委托给独立子 Agent 并立即 `end_turn`；「杂活与批量任务分流」（`delegate-routine-chores` / `{{profile:chore}}`）用于将高噪音只读日志排查、完整测试矩阵定位、外部调研与跨仓盘点分流给独立子 Agent；「独立只读审查与诊断」（`delegate-independent-review` / `{{profile:reviewer}}`）提供低打扰的跨模型只读 Code Review 与根因诊断；以及「通用行为与工作区策略」（`custom-behavior-policy`）。所有委托预设均通过 `root-only` 杜绝子 Agent 递归套娃。
 
 对于**已经打开的老会话**，可通过输入框工具栏的 `策略 (Policies)` 控件、输入框 `+ → Agent 策略规则` 附件源，或斜杠命令 `/policies <策略ID>` 将任意策略实时渲染后挂入当前轮次。
 

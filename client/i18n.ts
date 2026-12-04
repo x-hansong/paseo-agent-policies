@@ -64,7 +64,8 @@ export const EN_MESSAGES = {
   sectionPoliciesHint:
     "Shared rules sync across hosts; use \"This Host ({{host}})\" controls on any rule to bind machine-specific Profiles, switches, or variables locally without sync conflicts.",
   addPresetMonitor: "+ Monitor Delegation",
-  addPresetSpecialist: "+ Specialist Profile",
+  addPresetChores: "+ Routine Chores",
+  addPresetReview: "+ Independent Review",
   addPresetCustom: "+ Custom Policy",
   resetDefaultsBtn: "Reset Shared Defaults",
 
@@ -215,7 +216,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   sectionPoliciesHint:
     "共享策略会在多机间自动同步；每张卡片上均可单独设置「本机专属 Profile / 开关覆盖（仅 {{host}} 生效）」，互不污染、零冲突。",
   addPresetMonitor: "+ 耗时监控委托",
-  addPresetSpecialist: "+ 专家 Profile 委派",
+  addPresetChores: "+ 杂活与批量分流",
+  addPresetReview: "+ 独立审查与诊断",
   addPresetCustom: "+ 通用行为策略",
   resetDefaultsBtn: "恢复共享默认",
 
