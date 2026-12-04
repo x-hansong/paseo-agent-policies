@@ -1,0 +1,15 @@
+{
+  "id": "paseo-agent-policies",
+  "name": "Agent Policies",
+  "description": "Inject composable behavioral policies and Profile-bound delegation rules into Paseo agents without interfering with native subagents.",
+  "translations": {
+    "zh-CN": {
+      "name": "Agent 策略注入",
+      "description": "按 Provider、工作区与会话角色向 Paseo Agent 动态注入行为策略、Profile 绑定委托规则与单轮临时策略附件。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

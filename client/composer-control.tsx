@@ -1,0 +1,281 @@
+import {
+  type PluginOpenScreenInput,
+  useComposer,
+  useRpc,
+  useSettings,
+} from "@getpaseo/plugin/client";
+import { Combobox, type ComboboxItem, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useMemo } from "react";
+import {
+  POLICY_ATTACHMENT_SOURCE_ID,
+  POLICY_OVERRIDES_METADATA_KEY,
+  renderPolicyAttachmentRpc,
+} from "../shared/contracts";
+import {
+  DEFAULT_AGENT_POLICIES_SETTINGS,
+  type PolicyRule,
+  agentPoliciesSettings,
+} from "../shared/settings";
+import { usePoliciesI18n } from "./i18n";
+import {
+  cycleDraftOverride,
+  matchesProviderClientSide,
+  readOverridesFromMetadata,
+  summarizeScopeLabel,
+} from "./overrides";
+
+interface PolicyComboItem extends ComboboxItem {
+  kind: "policy" | "reset-overrides" | "open-studio";
+  policyId?: string;
+}
+
+export function createComposerPoliciesControl(
+  openScreen: (input: PluginOpenScreenInput) => void,
+) {
+  return function ComposerPoliciesControl() {
+    const composer = useComposer();
+    const settingsState = useSettings(agentPoliciesSettings);
+    const renderAttachment = useRpc(renderPolicyAttachmentRpc);
+    const toast = useToast();
+    const { t } = usePoliciesI18n();
+
+    const settings =
+      settingsState.status === "ready"
+        ? settingsState.values
+        : DEFAULT_AGENT_POLICIES_SETTINGS;
+
+    const isRunningAgent = composer.context === "agent";
+    const overrides = useMemo(
+      () => readOverridesFromMetadata(composer.agent.metadata),
+      [composer.agent.metadata],
+    );
+    const attachedIds = useMemo(
+      () =>
+        new Set(
+          composer.attachments
+            .filter((att) => att.sourceId === POLICY_ATTACHMENT_SOURCE_ID)
+            .map((att) => att.item.id),
+        ),
+      [composer.attachments],
+    );
+
+    const activeBadgeCount = useMemo(() => {
+      if (isRunningAgent) {
+        return attachedIds.size;
+      }
+      let count = 0;
+      for (const rule of settings.policies) {
+        const ov = overrides[rule.id];
+        if (ov === "enable") {
+          count += 1;
+          continue;
+        }
+        if (ov === "disable") continue;
+        if (
+          settings.enabled &&
+          rule.enabled &&
+          rule.scope.agentRole !== "subagents-only" &&
+          matchesProviderClientSide(rule.scope.providers, composer.agent.provider)
+        ) {
+          count += 1;
+        }
+      }
+      return count;
+    }, [
+      isRunningAgent,
+      attachedIds,
+      settings.policies,
+      settings.enabled,
+      overrides,
+      composer.agent.provider,
+    ]);
+
+    const controlTitle =
+      activeBadgeCount > 0
+        ? t("composerControlWithCount", { count: activeBadgeCount })
+        : t("composerControlTitle");
+
+    const buildItemForRule = useCallback(
+      (rule: PolicyRule): PolicyComboItem => {
+        const scopeText = summarizeScopeLabel(rule, t("badgeAllProviders"));
+
+        if (isRunningAgent) {
+          const isAttached = attachedIds.has(rule.id);
+          return {
+            id: `policy:${rule.id}`,
+            kind: "policy",
+            policyId: rule.id,
+            label: `${isAttached ? "✓ " : ""}${rule.name}`,
+            description: isAttached
+              ? t("composerAgentAttachedHint")
+              : t("composerAgentAttachHint", { scope: scopeText }),
+          };
+        }
+
+        const ov = overrides[rule.id];
+        const autoOn =
+          settings.enabled &&
+          rule.enabled &&
+          rule.scope.agentRole !== "subagents-only" &&
+          matchesProviderClientSide(rule.scope.providers, composer.agent.provider);
+
+        const effectiveOn = ov === "enable" ? true : ov === "disable" ? false : autoOn;
+        const description =
+          ov === "enable"
+            ? t("composerDraftForcedOn")
+            : ov === "disable"
+              ? t("composerDraftForcedOff")
+              : autoOn
+                ? t("composerDraftAutoOn", { scope: scopeText })
+                : t("composerDraftAutoOff", { scope: scopeText });
+
+        return {
+          id: `policy:${rule.id}`,
+          kind: "policy",
+          policyId: rule.id,
+          label: `${effectiveOn ? "✓ " : "○ "}${rule.name}`,
+          description,
+        };
+      },
+      [
+        isRunningAgent,
+        attachedIds,
+        overrides,
+        settings.enabled,
+        composer.agent.provider,
+        t,
+      ],
+    );
+
+    const search = useCallback(
+      async ({ query }: { query: string }): Promise<readonly PolicyComboItem[]> => {
+        const q = query.trim().toLowerCase();
+        const candidateRules = settings.policies.filter((rule) => {
+          if (!q && !rule.scope.composerControl) return false;
+          if (!q) return true;
+          const hay = `${rule.id}\n${rule.name}\n${rule.description}\n${rule.scope.providers.join(" ")}`.toLowerCase();
+          return hay.includes(q);
+        });
+
+        const items: PolicyComboItem[] = candidateRules.map(buildItemForRule);
+
+        const overrideCount = Object.keys(overrides).length;
+        if (!isRunningAgent && overrideCount > 0 && !q) {
+          items.push({
+            id: "action:reset-overrides",
+            kind: "reset-overrides",
+            label: t("composerDraftResetLabel"),
+            description: t("composerDraftResetDesc", { count: overrideCount }),
+          });
+        }
+
+        if (!q || "policies studio settings 策略 工作台".includes(q)) {
+          items.push({
+            id: "action:open-studio",
+            kind: "open-studio",
+            label: t("composerOpenStudioLabel"),
+            description: t("composerOpenStudioDesc"),
+          });
+        }
+
+        return items;
+      },
+      [settings.policies, buildItemForRule, overrides, isRunningAgent, t],
+    );
+
+    const handleSelect = useCallback(
+      async ({ item }: { item: PolicyComboItem }) => {
+        if (item.kind === "open-studio") {
+          openScreen({
+            screenId: "policies",
+            params: composer.agent.provider ? { provider: composer.agent.provider } : {},
+          });
+          return;
+        }
+
+        if (item.kind === "reset-overrides") {
+          await composer.setMetadata({ [POLICY_OVERRIDES_METADATA_KEY]: null });
+          return;
+        }
+
+        const policyId = item.policyId;
+        if (!policyId) return;
+        const rule = settings.policies.find((p) => p.id === policyId);
+        if (!rule) return;
+
+        if (isRunningAgent) {
+          if (attachedIds.has(rule.id)) {
+            composer.removeAttachment({
+              sourceId: POLICY_ATTACHMENT_SOURCE_ID,
+              itemId: rule.id,
+            });
+            toast.show(t("removedAttachmentToast", { name: rule.name }), { variant: "info" });
+          } else {
+            const rendered = await renderAttachment({
+              policyId: rule.id,
+              provider: composer.agent.provider ?? undefined,
+            });
+            composer.addAttachment({
+              sourceId: POLICY_ATTACHMENT_SOURCE_ID,
+              item: rendered.item,
+            });
+            toast.show(t("attachedPolicyToast", { name: rule.name }), { variant: "success" });
+            await composer.focus().catch(() => {});
+          }
+          return;
+        }
+
+        // Draft / new-workspace composer: update per-session metadata override for `agent.open.before`.
+        const nextDisposition = cycleDraftOverride(
+          rule,
+          overrides[rule.id],
+          composer.agent.provider,
+          settings.enabled,
+        );
+        const nextMap = { ...overrides };
+        if (nextDisposition === null) {
+          delete nextMap[rule.id];
+        } else {
+          nextMap[rule.id] = nextDisposition;
+        }
+        await composer.setMetadata({
+          [POLICY_OVERRIDES_METADATA_KEY]:
+            Object.keys(nextMap).length > 0 ? nextMap : null,
+        });
+      },
+      [
+        openScreen,
+        composer,
+        settings.policies,
+        settings.enabled,
+        isRunningAgent,
+        attachedIds,
+        renderAttachment,
+        toast,
+        t,
+        overrides,
+      ],
+    );
+
+    const currentValue = useMemo<ComboboxItem | null>(
+      () =>
+        activeBadgeCount > 0
+          ? {
+              id: "active-summary",
+              label: controlTitle,
+            }
+          : null,
+      [activeBadgeCount, controlTitle],
+    );
+
+    return (
+      <Combobox
+        title={controlTitle}
+        icon="ShieldCheck"
+        value={currentValue}
+        search={search}
+        onSelect={handleSelect}
+      />
+    );
+  };
+}

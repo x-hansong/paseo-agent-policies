@@ -1,0 +1,122 @@
+import {
+  PluginAttachmentItemSchema,
+  PluginAttachmentSearchPayloadSchema,
+  defineRpc,
+} from "@getpaseo/plugin";
+import { z } from "zod";
+
+/** Stored on `agent.metadata[POLICY_OVERRIDES_METADATA_KEY]` as `Record<policyId, "enable" | "disable">`. */
+export const POLICY_OVERRIDES_METADATA_KEY = "paseo-agent-policies.overrides";
+
+/** Paseo built-in label marking delegated child subagents. */
+export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+
+/** Attachment source ID registered with `client.addAttachmentSource`. */
+export const POLICY_ATTACHMENT_SOURCE_ID = "agent-policies";
+
+export const sessionPolicyOverrideSchema = z.enum(["enable", "disable"]);
+export type SessionPolicyOverride = z.output<typeof sessionPolicyOverrideSchema>;
+
+export const sessionPolicyOverridesMapSchema = z.record(
+  z.string().min(1).max(80),
+  sessionPolicyOverrideSchema,
+);
+export type SessionPolicyOverridesMap = z.output<typeof sessionPolicyOverridesMapSchema>;
+
+export const hostProfileSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  modeId: z.string().nullable(),
+  thinkingOptionId: z.string().nullable(),
+  notes: z.string().nullable(),
+});
+export type HostProfileSummary = z.output<typeof hostProfileSummarySchema>;
+
+export const hostProviderSummarySchema = z.object({
+  provider: z.string(),
+  label: z.string(),
+  enabled: z.boolean(),
+  status: z.string(),
+});
+export type HostProviderSummary = z.output<typeof hostProviderSummarySchema>;
+
+export const inspectEnvironmentRpc = defineRpc({
+  name: "policies.inspect-environment",
+  input: z.object({
+    cwd: z.string().optional(),
+  }),
+  output: z.object({
+    profiles: z.array(hostProfileSummarySchema),
+    providers: z.array(hostProviderSummarySchema),
+  }),
+});
+
+export const policyEvaluationItemSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  priority: z.number().int(),
+  matched: z.boolean(),
+  reason: z.enum([
+    "matched",
+    "forced-on",
+    "master-disabled",
+    "policy-disabled",
+    "forced-off",
+    "role-mismatch",
+    "provider-mismatch",
+    "workspace-mismatch",
+  ]),
+  renderedBody: z.string().nullable(),
+  resolvedProfiles: z.record(
+    z.string(),
+    z.object({
+      status: z.enum(["resolved", "unbound", "missing"]),
+      matchedName: z.string().nullable(),
+      providerSpec: z.string().nullable(),
+    }),
+  ),
+});
+export type PolicyEvaluationItem = z.output<typeof policyEvaluationItemSchema>;
+
+export const previewPoliciesRpc = defineRpc({
+  name: "policies.preview",
+  input: z.object({
+    provider: z.string().default("better-paseo-antigravity"),
+    cwd: z.string().default(""),
+    workspaceId: z.string().nullable().default(null),
+    agentId: z.string().default("preview-agent"),
+    isSubagent: z.boolean().default(false),
+    overrides: sessionPolicyOverridesMapSchema.default({}),
+  }),
+  output: z.object({
+    injectedPrompt: z.string().nullable(),
+    matchedCount: z.number().int(),
+    items: z.array(policyEvaluationItemSchema),
+  }),
+});
+
+export const searchPolicyAttachmentsRpc = defineRpc({
+  name: "policies.search-attachments",
+  input: z.object({
+    query: z.string().default(""),
+  }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
+
+export const renderPolicyAttachmentRpc = defineRpc({
+  name: "policies.render-attachment",
+  input: z.object({
+    policyId: z.string().min(1).max(80),
+    provider: z.string().optional(),
+    cwd: z.string().optional(),
+    workspaceId: z.string().nullable().optional(),
+    agentId: z.string().optional(),
+  }),
+  output: z.object({
+    item: PluginAttachmentItemSchema,
+  }),
+});
+
+export { PluginAttachmentItemSchema };

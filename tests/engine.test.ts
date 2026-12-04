@@ -1,0 +1,316 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  PARENT_AGENT_ID_LABEL,
+  POLICY_OVERRIDES_METADATA_KEY,
+  PluginAttachmentItemSchema,
+} from "../shared/contracts.ts";
+import {
+  DEFAULT_AGENT_POLICIES_SETTINGS,
+  DEFAULT_MONITOR_DELEGATION_POLICY,
+  agentPoliciesSettingsSchema,
+} from "../shared/settings.ts";
+import {
+  type HostAgentProfile,
+  evaluatePolicies,
+  formatPolicyAttachmentItem,
+  isDelegatedSubagent,
+  matchesProvider,
+  matchesWorkspacePatterns,
+  parseSessionOverrides,
+} from "../server/engine.ts";
+import { handleAgentOpenBefore } from "../server/handlers.ts";
+import { cycleDraftOverride, extractTemplateSlots } from "../client/overrides.ts";
+
+const SAMPLE_PROFILES: HostAgentProfile[] = [
+  {
+    id: "prof_mac_01",
+    name: "DeepSeek V4.1 Flash (Magpie / Claude Code)",
+    provider: "claude",
+    model: "auto/deepseek-v4.1-flash",
+    modeId: "default",
+    thinkingOptionId: null,
+    options: null,
+  },
+  {
+    id: "prof_linux_sol",
+    name: "Sol",
+    provider: "codex",
+    model: "gpt-6.1-sol",
+    modeId: "full-access",
+    thinkingOptionId: "medium",
+    featureValues: { fast_mode: true },
+  },
+];
+
+test("default monitor delegation policy matches Antigravity root session and preserves invoke_subagent", () => {
+  const result = evaluatePolicies(
+    DEFAULT_AGENT_POLICIES_SETTINGS,
+    {
+      agentId: "agent_root_1",
+      workspaceId: "ws_1",
+      provider: "better-paseo-antigravity",
+      cwd: "/Users/apple/dev_projects/afu-memory",
+      isSubagent: false,
+    },
+    SAMPLE_PROFILES,
+  );
+
+  assert.equal(result.matchedCount, 1);
+  assert.ok(result.injectedPrompt);
+  assert.match(result.injectedPrompt, /<paseo-agent-policies count="1">/);
+  assert.match(result.injectedPrompt, /invoke_subagent/);
+  assert.match(result.injectedPrompt, /run_workflow/);
+  assert.match(result.injectedPrompt, /create_agent/);
+  assert.match(result.injectedPrompt, /end_turn/);
+});
+
+test("root-only guard prevents recursive injection into delegated Paseo subagents", () => {
+  const labels = { [PARENT_AGENT_ID_LABEL]: "3c20f6dd-d0b4-44cc-a41b-49b5ecbfb91a" };
+  assert.equal(isDelegatedSubagent(labels), true);
+  assert.equal(isDelegatedSubagent({}), false);
+
+  const subagentEval = evaluatePolicies(
+    DEFAULT_AGENT_POLICIES_SETTINGS,
+    {
+      agentId: "agent_child_1",
+      workspaceId: "ws_1",
+      provider: "better-paseo-antigravity",
+      cwd: "/Users/apple/dev_projects/afu-memory",
+      isSubagent: isDelegatedSubagent(labels),
+    },
+    SAMPLE_PROFILES,
+  );
+
+  assert.equal(subagentEval.matchedCount, 0);
+  assert.equal(subagentEval.injectedPrompt, null);
+  assert.equal(subagentEval.items[0]?.reason, "role-mismatch");
+});
+
+test("provider scoping skips non-Antigravity providers unless overridden per session", () => {
+  const codexEval = evaluatePolicies(
+    DEFAULT_AGENT_POLICIES_SETTINGS,
+    {
+      agentId: "agent_codex",
+      workspaceId: "ws_1",
+      provider: "codex",
+      cwd: "/home/hansong/projects/paseo-plugin",
+      isSubagent: false,
+    },
+    SAMPLE_PROFILES,
+  );
+  assert.equal(codexEval.matchedCount, 0);
+  assert.equal(codexEval.items[0]?.reason, "provider-mismatch");
+
+  // Force-enable via composer session metadata override
+  const overrides = parseSessionOverrides({
+    [POLICY_OVERRIDES_METADATA_KEY]: {
+      "delegate-long-monitors": "enable",
+      invalid_entry: 123,
+    },
+  });
+  assert.deepEqual(overrides, { "delegate-long-monitors": "enable" });
+
+  const forcedEval = evaluatePolicies(
+    DEFAULT_AGENT_POLICIES_SETTINGS,
+    {
+      agentId: "agent_codex",
+      workspaceId: "ws_1",
+      provider: "codex",
+      cwd: "/home/hansong/projects/paseo-plugin",
+      isSubagent: false,
+      overrides,
+    },
+    SAMPLE_PROFILES,
+  );
+  assert.equal(forcedEval.matchedCount, 1);
+  assert.equal(forcedEval.items[0]?.reason, "forced-on");
+});
+
+test("server-side Profile resolution supports exact ID and cross-host Fleet Sync name fallback", () => {
+  const boundByForeignHostId = agentPoliciesSettingsSchema.parse({
+    enabled: true,
+    language: "zh-CN",
+    policies: [
+      {
+        ...DEFAULT_MONITOR_DELEGATION_POLICY,
+        bindings: {
+          profiles: {
+            monitor: {
+              id: "foreign_macos_profile_id_not_on_linux",
+              name: "sol", // case-insensitive name match against prof_linux_sol ("Sol")
+            },
+          },
+          vars: {
+            delegated_scenes: "- Custom ODPS batch wait",
+            extra_constraints: "- Read-only logs only",
+          },
+        },
+      },
+    ],
+  });
+
+  const result = evaluatePolicies(
+    boundByForeignHostId,
+    {
+      agentId: "agent_root",
+      workspaceId: "ws_1",
+      provider: "antigravity",
+      cwd: "/home/hansong/projects/afu-memory",
+      isSubagent: false,
+    },
+    SAMPLE_PROFILES,
+  );
+
+  assert.equal(result.matchedCount, 1);
+  assert.equal(result.items[0]?.resolvedProfiles.monitor?.status, "resolved");
+  assert.equal(result.items[0]?.resolvedProfiles.monitor?.matchedName, "Sol");
+  assert.equal(result.items[0]?.resolvedProfiles.monitor?.providerSpec, "codex/gpt-6.1-sol");
+  assert.ok(result.injectedPrompt);
+  assert.match(result.injectedPrompt, /"codex\/gpt-6\.1-sol"/);
+  assert.match(result.injectedPrompt, /"modeId":"full-access"/);
+  assert.match(result.injectedPrompt, /"thinkingOptionId":"medium"/);
+  assert.match(result.injectedPrompt, /"fast_mode":true/);
+  assert.match(result.injectedPrompt, /- Custom ODPS batch wait/);
+});
+
+test("workspace pattern matching handles substrings, globs, prefixes, and !exclusions", () => {
+  assert.equal(matchesWorkspacePatterns([], "/any/path"), true);
+  assert.equal(
+    matchesWorkspacePatterns(["afu-memory"], "/Users/apple/dev_projects/afu-memory"),
+    true,
+  );
+  assert.equal(
+    matchesWorkspacePatterns(["afu-memory"], "/Users/apple/dev_projects/other-repo"),
+    false,
+  );
+  assert.equal(
+    matchesWorkspacePatterns(["*/video-*", "!*/video-archive*"], "/data/video-workbench"),
+    true,
+  );
+  assert.equal(
+    matchesWorkspacePatterns(["*/video-*", "!*/video-archive*"], "/data/video-archive-old"),
+    false,
+  );
+  assert.equal(matchesProvider(["better-paseo-antigravity"], "better-paseo-antigravity/gemini-4"), true);
+});
+
+test("mid-session attachment item validates against Paseo PluginAttachmentItemSchema", () => {
+  const item = formatPolicyAttachmentItem(
+    DEFAULT_MONITOR_DELEGATION_POLICY,
+    {
+      agentId: "live_agent_1",
+      workspaceId: "ws_1",
+      provider: "better-paseo-antigravity",
+      cwd: "/Users/apple/dev_projects/afu-memory",
+      isSubagent: false,
+    },
+    SAMPLE_PROFILES,
+  );
+
+  const parsed = PluginAttachmentItemSchema.parse(item);
+  assert.equal(parsed.id, "delegate-long-monitors");
+  assert.equal(parsed.resourceType, "agent-policy");
+  assert.match(parsed.text, /<paseo-policy-directive id="delegate-long-monitors"/);
+});
+
+test("handleAgentOpenBefore skips history/background opens and appends prompt for interactive root sessions", async () => {
+  const mockSettings = {
+    async read() {
+      return {
+        status: "ready" as const,
+        revision: "rev1",
+        values: DEFAULT_AGENT_POLICIES_SETTINGS,
+      };
+    },
+    subscribe: () => () => {},
+  };
+  const mockContext = {
+    signal: new AbortController().signal,
+    paseo: {
+      config: {
+        async get() {
+          return { config: { agentProfiles: SAMPLE_PROFILES } };
+        },
+      },
+    },
+  } as unknown as Parameters<typeof handleAgentOpenBefore>[1];
+
+  const baseReq = {
+    agentId: "agent_1",
+    workspaceId: "ws_1",
+    provider: "better-paseo-antigravity",
+    cwd: "/home/hansong/projects/paseo-plugin",
+    reason: "create" as const,
+    purpose: "interactive" as const,
+    title: "Test",
+    background: false,
+    labels: {},
+    metadata: {},
+    appendSystemPrompt: ["Existing prompt"],
+    tools: [],
+    env: {},
+    mcpServers: {},
+  };
+
+  // History open -> untouched
+  const historyRes = await handleAgentOpenBefore(
+    { ...baseReq, purpose: "history" },
+    mockContext,
+    mockSettings,
+  );
+  assert.equal(historyRes, undefined);
+
+  // Background open -> untouched
+  const bgRes = await handleAgentOpenBefore(
+    { ...baseReq, background: true },
+    mockContext,
+    mockSettings,
+  );
+  assert.equal(bgRes, undefined);
+
+  // Interactive root open -> appends rendered policies while preserving existing entries
+  const interactiveRes = await handleAgentOpenBefore(baseReq, mockContext, mockSettings);
+  assert.ok(interactiveRes);
+  assert.equal(interactiveRes.appendSystemPrompt?.length, 2);
+  assert.equal(interactiveRes.appendSystemPrompt?.[0], "Existing prompt");
+  assert.match(interactiveRes.appendSystemPrompt?.[1] ?? "", /<paseo-agent-policies count="1">/);
+});
+
+test("client slot extraction and draft override cycling behave deterministically", () => {
+  const slots = extractTemplateSlots(DEFAULT_MONITOR_DELEGATION_POLICY.template);
+  assert.deepEqual(slots.profileSlots, ["monitor"]);
+  assert.deepEqual(slots.varKeys, ["delegated_scenes", "extra_constraints"]);
+
+  // Auto ON on Antigravity -> first tap mutes ("disable"), second tap restores auto (null)
+  const firstTap = cycleDraftOverride(
+    DEFAULT_MONITOR_DELEGATION_POLICY,
+    undefined,
+    "better-paseo-antigravity",
+    true,
+  );
+  assert.equal(firstTap, "disable");
+  const secondTap = cycleDraftOverride(
+    DEFAULT_MONITOR_DELEGATION_POLICY,
+    firstTap,
+    "better-paseo-antigravity",
+    true,
+  );
+  assert.equal(secondTap, null);
+
+  // Auto OFF on Codex -> first tap forces ON ("enable"), second tap restores auto (null)
+  const codexFirst = cycleDraftOverride(
+    DEFAULT_MONITOR_DELEGATION_POLICY,
+    undefined,
+    "codex",
+    true,
+  );
+  assert.equal(codexFirst, "enable");
+  const codexSecond = cycleDraftOverride(
+    DEFAULT_MONITOR_DELEGATION_POLICY,
+    codexFirst,
+    "codex",
+    true,
+  );
+  assert.equal(codexSecond, null);
+});
