@@ -274,7 +274,7 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   addVarPlaceholder: "新变量名（例如 delegated_scenes）",
   sectionLocalModal: "本机专属覆盖项（仅 {{host}} · 本地文件不同步）",
   sectionLocalModalHint:
-    "以下内容仅写入本机 {{path}}，优先于上方共享配置生效，不会改动 Fleet Sync 同步文件。",
+    "以下内容仅写入 {{host}} 本机 {{path}}，优先于上方共享配置生效，不会改动 Fleet Sync 同步文件。",
   localVarOverrideLabel: "本机覆盖变量 var:{{key}}（留空则跟随上方共享值）",
   localWorkspaceOverrideToggle: "在 {{host}} 上覆盖工作区目录过滤规则",
   localWorkspaceOverrideHint: "开启后仅在当前机器使用下方目录规则替代共享目录过滤。",

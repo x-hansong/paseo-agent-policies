@@ -1,6 +1,6 @@
 {
   "name": "paseo-agent-policies",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Composable behavioral policy and prompt injector for Paseo agents with server-side Profile expansion, non-interrupting monitor delegation, and mid-session policy attachments.",
@@ -23,7 +23,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "check": "node -e 'const fs=require(\"node:fs\"),{execFileSync}=require(\"node:child_process\");const s=\"../paseo-plugin/scripts/check-plugin.mjs\";if(fs.existsSync(s)){execFileSync(process.execPath,[s,\".\"],{stdio:\"inherit\"});}else{execFileSync(\"npm\",[\"run\",\"typecheck\"],{stdio:\"inherit\"});execFileSync(\"npm\",[\"test\"],{stdio:\"inherit\"});}'"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.19.1",

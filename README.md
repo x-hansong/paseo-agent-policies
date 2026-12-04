@@ -1,6 +1,6 @@
 # Paseo Agent Policies (`paseo-agent-policies`)
 
-Composable behavioral policy & prompt injector for Paseo (`>=0.19.1`), supporting:
+Composable behavioral policy & prompt injector for Paseo (`>=0.18.0`), supporting:
 
 1. **Silent conditional System Prompt injection (`agent.open.before`)** — match rules by provider (`better-paseo-antigravity`, `claude`, `codex`, `*`, …), workspace path patterns (`afu-memory`, `*/video-*`, `!*/tmp/*`), and hierarchy (`root-only` / `subagents-only` / `all`).
 2. **Server-side Paseo Profile pre-expansion (`{{profile:<slot>}}`)** — bind any Paseo Profile in the UI; the server resolves `provider/model`, `modeId`, `thinkingOptionId`, and `features` (with cross-host profile-name fallback for `paseo-fleet-sync`) directly into `create_agent` instructions so the main agent needs zero `list_profiles` calls.
@@ -15,11 +15,7 @@ Composable behavioral policy & prompt injector for Paseo (`>=0.19.1`), supportin
 
 ```bash
 npm install
-npm run typecheck
-npm test
-
-# Client DOM-API safety audit (must output zero matches)
-rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" index.client.tsx client/
+npm run check
 
 # Install or reload in local Paseo daemon
 paseo plugin install /home/hansong/projects/paseo-agent-policies --id paseo-agent-policies

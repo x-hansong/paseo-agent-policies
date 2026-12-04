@@ -16,7 +16,7 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 
 ## 配置说明
 
-插件要求服务端 Daemon 与各端 App 版本不低于 Paseo 0.19.1，无需外部账号或第三方工具，支持 macOS、Linux、Windows 及移动端界面。
+插件要求服务端 Daemon 与各端 App 版本不低于 Paseo 0.18.0，无需外部账号或第三方工具，支持 macOS、Linux、Windows 及移动端界面。
 
 可在 **Settings → Plugins → Agent 策略注入**（或通过命令面板 / `/policies` 打开策略工作台）管理策略开关、下拉绑定 Profile、修改场景变量，并通过底部「实时注入效果预览」核对任意 Provider 与工作区下的实际渲染文本。
 

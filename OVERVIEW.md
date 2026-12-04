@@ -16,7 +16,7 @@ For sessions that are already open, any policy can also be attached to a single 
 
 ## Setup
 
-Agent Policies requires Paseo 0.19.1 or later on the daemon and on each client app. It uses no external accounts, API keys, or third-party tools, and runs on macOS, Linux, and Windows.
+Agent Policies requires Paseo 0.18.0 or later on the daemon and on each client app. It uses no external accounts, API keys, or third-party tools, and runs on macOS, Linux, and Windows.
 
 Open **Settings → Plugins → Agent Policies** (or run **Manage Agent Policies** from the Command Center) to enable or edit rules, bind Paseo profiles to `{{profile:<slot>}}` slots, customize `{{var:<key>}}` variables, and preview the rendered system prompt against any provider and workspace directory.
 
