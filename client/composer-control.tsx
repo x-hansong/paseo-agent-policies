@@ -5,10 +5,12 @@ import {
   useSettings,
 } from "@getpaseo/plugin/client";
 import { Combobox, type ComboboxItem, useToast } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import {
   POLICY_ATTACHMENT_SOURCE_ID,
   POLICY_OVERRIDES_METADATA_KEY,
+  readLocalOverridesRpc,
   renderPolicyAttachmentRpc,
 } from "../shared/contracts";
 import {
@@ -20,6 +22,7 @@ import { usePoliciesI18n } from "./i18n";
 import {
   cycleDraftOverride,
   matchesProviderClientSide,
+  mergeClientEffectiveSettings,
   readOverridesFromMetadata,
   summarizeScopeLabel,
 } from "./overrides";
@@ -35,14 +38,25 @@ export function createComposerPoliciesControl(
   return function ComposerPoliciesControl() {
     const composer = useComposer();
     const settingsState = useSettings(agentPoliciesSettings);
+    const readLocalOverrides = useRpc(readLocalOverridesRpc);
     const renderAttachment = useRpc(renderPolicyAttachmentRpc);
     const toast = useToast();
     const { t } = usePoliciesI18n();
 
-    const settings =
+    const localQuery = useQuery({
+      queryKey: ["paseo-agent-policies", "local-overrides"],
+      queryFn: () => readLocalOverrides({}),
+    });
+
+    const sharedSettings =
       settingsState.status === "ready"
         ? settingsState.values
         : DEFAULT_AGENT_POLICIES_SETTINGS;
+
+    const settings = useMemo(
+      () => mergeClientEffectiveSettings(sharedSettings, localQuery.data?.overrides),
+      [sharedSettings, localQuery.data?.overrides],
+    );
 
     const isRunningAgent = composer.context === "agent";
     const overrides = useMemo(
@@ -225,7 +239,6 @@ export function createComposerPoliciesControl(
           return;
         }
 
-        // Draft / new-workspace composer: update per-session metadata override for `agent.open.before`.
         const nextDisposition = cycleDraftOverride(
           rule,
           overrides[rule.id],

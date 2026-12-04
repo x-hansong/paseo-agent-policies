@@ -2,16 +2,20 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   inspectEnvironmentRpc,
   previewPoliciesRpc,
+  readLocalOverridesRpc,
   renderPolicyAttachmentRpc,
   searchPolicyAttachmentsRpc,
+  writeLocalOverridesRpc,
 } from "./shared/contracts";
 import { agentPoliciesSettings } from "./shared/settings";
 import {
   handleAgentOpenBefore,
   handleInspectEnvironment,
   handlePreviewPolicies,
+  handleReadLocalOverrides,
   handleRenderPolicyAttachment,
   handleSearchPolicyAttachments,
+  handleWriteLocalOverrides,
 } from "./server/handlers";
 
 export default function contribute(server: PluginServerContext) {
@@ -20,6 +24,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(inspectEnvironmentRpc, (input, context) =>
     handleInspectEnvironment(input, context),
   );
+  server.handle(readLocalOverridesRpc, (input) => handleReadLocalOverrides(input));
+  server.handle(writeLocalOverridesRpc, (input) => handleWriteLocalOverrides(input));
   server.handle(previewPoliciesRpc, (input, context) =>
     handlePreviewPolicies(input, context, settings),
   );

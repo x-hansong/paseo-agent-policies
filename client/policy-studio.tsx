@@ -17,16 +17,21 @@ import {
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type HostProfileSummary,
   inspectEnvironmentRpc,
   previewPoliciesRpc,
+  readLocalOverridesRpc,
+  writeLocalOverridesRpc,
 } from "../shared/contracts";
 import {
   type AgentPoliciesSettings,
+  EMPTY_LOCAL_HOST_OVERRIDES,
+  type LocalHostOverrides,
+  type LocalPolicyRuleOverride,
   POLICY_PRESETS,
   type PolicyAgentRole,
   type PolicyProfileRef,
@@ -35,14 +40,21 @@ import {
   policyRuleSchema,
 } from "../shared/settings";
 import { type MessageKey, usePoliciesI18n } from "./i18n";
-import { extractTemplateSlots } from "./overrides";
+import {
+  extractTemplateSlots,
+  hasRuleLocalOverride,
+  mergeClientEffectiveSettings,
+} from "./overrides";
+
+const INHERIT_SENTINEL = "__inherit_shared__";
 
 function makeUniquePolicyId(baseId: string, existingIds: Set<string>): string {
-  const clean = baseId
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64) || "custom-policy";
+  const clean =
+    baseId
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "custom-policy";
   if (!existingIds.has(clean)) return clean;
   let counter = 2;
   while (existingIds.has(`${clean}-${counter}`)) {
@@ -96,10 +108,23 @@ function resolveDropdownProfileValue(
   };
 }
 
+function encodeTriBool(val: boolean | undefined): "inherit" | "true" | "false" {
+  if (val === true) return "true";
+  if (val === false) return "false";
+  return "inherit";
+}
+
+function decodeTriBool(raw: string): boolean | undefined {
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return undefined;
+}
+
 interface StudioInnerProps {
   theme: PluginSurfaceProps["theme"];
   layout: PluginSurfaceProps["layout"];
   hostId: string;
+  hostLabel: string;
   initialProvider?: string;
   initialCwd?: string;
 }
@@ -108,12 +133,16 @@ function PolicyStudioInner({
   theme,
   layout,
   hostId,
+  hostLabel,
   initialProvider,
   initialCwd,
 }: StudioInnerProps) {
   const settingsState = useSettings(agentPoliciesSettings);
   const inspectEnv = useRpc(inspectEnvironmentRpc);
+  const readLocalOverrides = useRpc(readLocalOverridesRpc);
+  const writeLocalOverrides = useRpc(writeLocalOverridesRpc);
   const previewPolicies = useRpc(previewPoliciesRpc);
+  const queryClient = useQueryClient();
   const toast = useToast();
   const { t } = usePoliciesI18n();
   const colors = theme.colors;
@@ -123,6 +152,7 @@ function PolicyStudioInner({
   );
   const [previewCwd, setPreviewCwd] = useState(initialCwd?.trim() || "");
   const [previewIsSubagent, setPreviewIsSubagent] = useState(false);
+  const [previewIgnoreLocal, setPreviewIgnoreLocal] = useState(false);
 
   useEffect(() => {
     if (initialProvider?.trim()) setPreviewProvider(initialProvider.trim());
@@ -137,10 +167,40 @@ function PolicyStudioInner({
     queryFn: () => inspectEnv(previewCwd ? { cwd: previewCwd } : {}),
   });
 
+  const localQuery = useQuery({
+    queryKey: ["paseo-agent-policies", "local-overrides", hostId],
+    queryFn: () => readLocalOverrides({}),
+  });
+
+  const localOverrides = localQuery.data?.overrides ?? EMPTY_LOCAL_HOST_OVERRIDES;
+  const hostDisplayName = localQuery.data?.hostname || hostLabel || "local";
+  const localFilePath =
+    localQuery.data?.filePath || "~/.config/paseo/agent-policies.local.json";
+  const hasAnyLocal =
+    localOverrides.enabled !== undefined ||
+    Object.keys(localOverrides.policies).length > 0;
+
+  const saveLocalMutation = useMutation({
+    mutationFn: (next: LocalHostOverrides) => writeLocalOverrides({ overrides: next }),
+    onSuccess: (res) => {
+      queryClient.setQueryData(
+        ["paseo-agent-policies", "local-overrides", hostId],
+        res,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "local-overrides"],
+      });
+    },
+    onError: () => {
+      toast.error(t("saveFailed"));
+    },
+  });
+
   const hostProfiles = envQuery.data?.profiles ?? [];
   const hostProviders = envQuery.data?.providers ?? [];
 
   const readyRevision = settingsState.status === "ready" ? settingsState.revision : "";
+  const localCacheKey = JSON.stringify(localOverrides);
 
   const previewQuery = useQuery({
     queryKey: [
@@ -148,9 +208,11 @@ function PolicyStudioInner({
       "preview",
       hostId,
       readyRevision,
+      localCacheKey,
       previewProvider,
       previewCwd,
       previewIsSubagent,
+      previewIgnoreLocal,
     ],
     enabled: settingsState.status === "ready",
     queryFn: () =>
@@ -160,11 +222,12 @@ function PolicyStudioInner({
         workspaceId: null,
         agentId: "preview-agent",
         isSubagent: previewIsSubagent,
+        ignoreLocalOverrides: previewIgnoreLocal,
         overrides: {},
       }),
   });
 
-  // Modal editor state
+  // Modal editor state (Shared rule + Local overrides for that rule)
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingOriginalId, setEditingOriginalId] = useState<string | null>(null);
   const [draft, setDraft] = useState<PolicyRule | null>(null);
@@ -173,20 +236,30 @@ function PolicyStudioInner({
   const [priorityInputText, setPriorityInputText] = useState("100");
   const [newProfileSlotKey, setNewProfileSlotKey] = useState("");
   const [newVarKey, setNewVarKey] = useState("");
+  const [localVarsDraft, setLocalVarsDraft] = useState<Record<string, string>>({});
+  const [localWorkspacesEnabled, setLocalWorkspacesEnabled] = useState(false);
+  const [localWorkspacesText, setLocalWorkspacesText] = useState("");
   const [editorError, setEditorError] = useState<string | null>(null);
 
-  const openEditorForRule = useCallback((rule: PolicyRule, isNew: boolean) => {
-    const copy = cloneRule(rule);
-    setEditingOriginalId(isNew ? null : rule.id);
-    setDraft(copy);
-    setProvidersInputText(copy.scope.providers.join(", "));
-    setWorkspaceInputText(copy.scope.workspacePatterns.join("\n"));
-    setPriorityInputText(String(copy.priority));
-    setNewProfileSlotKey("");
-    setNewVarKey("");
-    setEditorError(null);
-    setEditorOpen(true);
-  }, []);
+  const openEditorForRule = useCallback(
+    (rule: PolicyRule, isNew: boolean, currentLocal: LocalHostOverrides) => {
+      const copy = cloneRule(rule);
+      const localPatch = isNew ? undefined : currentLocal.policies[rule.id];
+      setEditingOriginalId(isNew ? null : rule.id);
+      setDraft(copy);
+      setProvidersInputText(copy.scope.providers.join(", "));
+      setWorkspaceInputText(copy.scope.workspacePatterns.join("\n"));
+      setPriorityInputText(String(copy.priority));
+      setNewProfileSlotKey("");
+      setNewVarKey("");
+      setLocalVarsDraft({ ...(localPatch?.vars ?? {}) });
+      setLocalWorkspacesEnabled(localPatch?.workspacePatterns !== undefined);
+      setLocalWorkspacesText((localPatch?.workspacePatterns ?? []).join("\n"));
+      setEditorError(null);
+      setEditorOpen(true);
+    },
+    [],
+  );
 
   const draftDetectedSlots = useMemo(() => {
     if (!draft) return { profileSlots: [] as string[], varKeys: [] as string[] };
@@ -206,7 +279,14 @@ function PolicyStudioInner({
   }, [draft]);
 
   const providerQuickChips = useMemo(() => {
-    const seen = new Set<string>(["*", "better-paseo-antigravity", "antigravity", "claude", "codex", "opencode"]);
+    const seen = new Set<string>([
+      "*",
+      "better-paseo-antigravity",
+      "antigravity",
+      "claude",
+      "codex",
+      "opencode",
+    ]);
     for (const p of hostProviders) {
       if (p.provider) seen.add(p.provider);
     }
@@ -233,8 +313,10 @@ function PolicyStudioInner({
 
   const values = settingsState.values;
   const revision = settingsState.revision;
+  const effectiveSettings = mergeClientEffectiveSettings(values, localOverrides);
+  const busy = settingsState.saving || saveLocalMutation.isPending;
 
-  const persistSettings = async (nextValues: AgentPoliciesSettings, silent = false) => {
+  const persistSharedSettings = async (nextValues: AgentPoliciesSettings, silent = false) => {
     const ok = await settingsState.save(nextValues, revision);
     if (!ok) {
       toast.error(t("saveFailed"));
@@ -246,6 +328,35 @@ function PolicyStudioInner({
     return true;
   };
 
+  const updateLocalRulePatch = (
+    policyId: string,
+    updater: (prev: LocalPolicyRuleOverride) => LocalPolicyRuleOverride | null,
+  ) => {
+    const prevPatch: LocalPolicyRuleOverride = localOverrides.policies[policyId] ?? {
+      profiles: {},
+      vars: {},
+    };
+    const updated = updater({
+      ...prevPatch,
+      profiles: { ...prevPatch.profiles },
+      vars: { ...prevPatch.vars },
+    });
+    const nextPolicies = { ...localOverrides.policies };
+    if (updated === null) {
+      delete nextPolicies[policyId];
+    } else {
+      nextPolicies[policyId] = updated;
+    }
+    saveLocalMutation.mutate(
+      { ...localOverrides, policies: nextPolicies },
+      {
+        onSuccess: () => {
+          toast.show(t("savedLocalToast", { host: hostDisplayName }), { variant: "success" });
+        },
+      },
+    );
+  };
+
   const handleAddFromPreset = (presetIndex: number) => {
     const preset = POLICY_PRESETS[presetIndex] ?? POLICY_PRESETS[0];
     if (!preset) return;
@@ -253,7 +364,7 @@ function PolicyStudioInner({
     const fresh = cloneRule(preset.defaultRule);
     fresh.id = makeUniquePolicyId(fresh.id, existingIds);
     fresh.enabled = true;
-    openEditorForRule(fresh, true);
+    openEditorForRule(fresh, true, localOverrides);
   };
 
   const handleDuplicateRule = (rule: PolicyRule) => {
@@ -261,20 +372,25 @@ function PolicyStudioInner({
     const copy = cloneRule(rule);
     copy.id = makeUniquePolicyId(`${rule.id}-copy`, existingIds);
     copy.name = `${rule.name} (Copy)`;
-    openEditorForRule(copy, true);
+    openEditorForRule(copy, true, localOverrides);
   };
 
   const handleDeleteRule = (id: string) => {
     const nextPolicies = values.policies.filter((p) => p.id !== id);
-    void persistSettings({ ...values, policies: nextPolicies });
+    void persistSharedSettings({ ...values, policies: nextPolicies });
+    if (id in localOverrides.policies) {
+      const nextLocalPolicies = { ...localOverrides.policies };
+      delete nextLocalPolicies[id];
+      saveLocalMutation.mutate({ ...localOverrides, policies: nextLocalPolicies });
+    }
   };
 
-  const handleToggleRuleEnabled = (id: string, enabled: boolean) => {
+  const handleToggleSharedRuleEnabled = (id: string, enabled: boolean) => {
     const nextPolicies = values.policies.map((p) => (p.id === id ? { ...p, enabled } : p));
-    void persistSettings({ ...values, policies: nextPolicies }, true);
+    void persistSharedSettings({ ...values, policies: nextPolicies }, true);
   };
 
-  const handleQuickProfileChange = (policyId: string, slot: string, selectedValue: string) => {
+  const handleSharedProfileChange = (policyId: string, slot: string, selectedValue: string) => {
     if (selectedValue.startsWith("__missing__:")) return;
     const matchedProfile = hostProfiles.find((p) => p.id === selectedValue);
     const nextRef: PolicyProfileRef = matchedProfile
@@ -294,7 +410,22 @@ function PolicyStudioInner({
         },
       };
     });
-    void persistSettings({ ...values, policies: nextPolicies });
+    void persistSharedSettings({ ...values, policies: nextPolicies });
+  };
+
+  const handleLocalProfileChange = (policyId: string, slot: string, selectedValue: string) => {
+    if (selectedValue.startsWith("__missing__:")) return;
+    updateLocalRulePatch(policyId, (prev) => {
+      if (selectedValue === INHERIT_SENTINEL) {
+        delete prev.profiles[slot];
+      } else {
+        const matchedProfile = hostProfiles.find((p) => p.id === selectedValue);
+        prev.profiles[slot] = matchedProfile
+          ? { id: matchedProfile.id, name: matchedProfile.name }
+          : { id: "", name: "" };
+      }
+      return prev;
+    });
   };
 
   const handleSaveEditorDraft = async () => {
@@ -333,7 +464,9 @@ function PolicyStudioInner({
       id: trimmedId,
       name: trimmedName,
       description: draft.description.trim(),
-      priority: Number.isFinite(parsedPriority) ? Math.max(-1000, Math.min(10000, parsedPriority)) : 100,
+      priority: Number.isFinite(parsedPriority)
+        ? Math.max(-1000, Math.min(10000, parsedPriority))
+        : 100,
       scope: {
         ...draft.scope,
         providers: parsedProviders.length > 0 ? parsedProviders : ["*"],
@@ -353,10 +486,44 @@ function PolicyStudioInner({
         ? [...values.policies, validated.data]
         : values.policies.map((p) => (p.id === editingOriginalId ? validated.data : p));
 
-    const ok = await persistSettings({ ...values, policies: nextPolicies });
-    if (ok) {
-      setEditorOpen(false);
+    const ok = await persistSharedSettings({ ...values, policies: nextPolicies });
+    if (!ok) return;
+
+    // Also persist any local variable / workspace overrides edited in the modal.
+    const cleanedLocalVars: Record<string, string> = {};
+    for (const [k, v] of Object.entries(localVarsDraft)) {
+      if (v.trim().length > 0) {
+        cleanedLocalVars[k] = v;
+      }
     }
+    const existingRuleLocal =
+      (editingOriginalId ? localOverrides.policies[editingOriginalId] : undefined) ?? {
+        profiles: {},
+        vars: {},
+      };
+    const nextLocalPolicies = { ...localOverrides.policies };
+    if (editingOriginalId && editingOriginalId !== trimmedId) {
+      delete nextLocalPolicies[editingOriginalId];
+    }
+    nextLocalPolicies[trimmedId] = {
+      ...(existingRuleLocal.enabled !== undefined ? { enabled: existingRuleLocal.enabled } : {}),
+      profiles: { ...existingRuleLocal.profiles },
+      vars: cleanedLocalVars,
+      ...(localWorkspacesEnabled
+        ? {
+            workspacePatterns: localWorkspacesText
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean),
+          }
+        : {}),
+    };
+    await saveLocalMutation.mutateAsync({
+      ...localOverrides,
+      policies: nextLocalPolicies,
+    });
+
+    setEditorOpen(false);
   };
 
   const toggleProviderChipInDraft = (chip: string) => {
@@ -381,7 +548,7 @@ function PolicyStudioInner({
     setProvidersInputText(next.join(", "));
   };
 
-  const buildProfileSelectOptions = (ref: PolicyProfileRef | undefined) => {
+  const buildSharedProfileSelectOptions = (ref: PolicyProfileRef | undefined) => {
     const resolved = resolveDropdownProfileValue(ref, hostProfiles);
     const options: { label: string; value: string }[] = [
       { label: t("profileUnboundOption"), value: "" },
@@ -402,6 +569,46 @@ function PolicyStudioInner({
     return { currentValue: resolved.currentValue, options };
   };
 
+  const buildLocalProfileSelectOptions = (
+    sharedRef: PolicyProfileRef | undefined,
+    localRef: PolicyProfileRef | undefined,
+    hasLocalSlot: boolean,
+  ) => {
+    const sharedSummary =
+      sharedRef?.name?.trim() || sharedRef?.id?.trim() || t("sharedUnboundShort");
+    const options: { label: string; value: string }[] = [
+      {
+        label: t("followSharedProfileOption", { summary: sharedSummary }),
+        value: INHERIT_SENTINEL,
+      },
+      {
+        label: t("profileUnboundOption"),
+        value: "",
+      },
+    ];
+
+    let currentValue = INHERIT_SENTINEL;
+    if (hasLocalSlot) {
+      const resolved = resolveDropdownProfileValue(localRef, hostProfiles);
+      currentValue = resolved.currentValue;
+      if (resolved.missingLabel) {
+        options.push({
+          label: t("profileMissingTag", { name: resolved.missingLabel }),
+          value: resolved.currentValue,
+        });
+      }
+    }
+
+    for (const p of hostProfiles) {
+      const spec = p.model ? `${p.provider}/${p.model}` : p.provider;
+      options.push({
+        label: `${p.name} (${spec})`,
+        value: p.id,
+      });
+    }
+    return { currentValue, options };
+  };
+
   const roleBadgeLabel = (role: PolicyAgentRole) => {
     if (role === "root-only") return t("badgeRootOnly");
     if (role === "subagents-only") return t("badgeSubagentsOnly");
@@ -419,28 +626,93 @@ function PolicyStudioInner({
         alignSelf: "center",
       }}
     >
-      {/* 1. Master Switch & Language */}
+      {/* 1. Global Switch, Host Overrides & Language */}
       <SettingsSection title={t("sectionGeneral")}>
         <SettingsCard>
           <SettingsSwitch
             label={t("masterEnabledLabel")}
             hint={t("masterEnabledHint")}
             value={values.enabled}
-            disabled={settingsState.saving}
-            onValueChange={(enabled) => void persistSettings({ ...values, enabled }, true)}
+            disabled={busy}
+            onValueChange={(enabled) => void persistSharedSettings({ ...values, enabled }, true)}
+          />
+          <SettingsSelect
+            label={t("hostMasterOverrideLabel", { host: hostDisplayName })}
+            hint={t("hostMasterOverrideHint", { path: localFilePath })}
+            value={encodeTriBool(localOverrides.enabled)}
+            disabled={busy}
+            options={[
+              {
+                label: values.enabled ? t("inheritSharedOn") : t("inheritSharedOff"),
+                value: "inherit",
+              },
+              { label: t("localForceOn", { host: hostDisplayName }), value: "true" },
+              { label: t("localForceOff", { host: hostDisplayName }), value: "false" },
+            ]}
+            onValueChange={(raw) => {
+              const decoded = decodeTriBool(raw);
+              const next: LocalHostOverrides = {
+                version: 1,
+                ...(decoded !== undefined ? { enabled: decoded } : {}),
+                policies: localOverrides.policies,
+              };
+              saveLocalMutation.mutate(next, {
+                onSuccess: () =>
+                  toast.show(t("savedLocalToast", { host: hostDisplayName }), {
+                    variant: "success",
+                  }),
+              });
+            }}
           />
           <SettingsSelect
             label={t("languageLabel")}
             hint={t("languageHint")}
             value={values.language}
-            disabled={settingsState.saving}
+            disabled={busy}
             options={[
               { label: t("languageAuto"), value: "auto" },
               { label: t("languageEn"), value: "en" },
               { label: t("languageZh"), value: "zh-CN" },
             ]}
-            onValueChange={(language) => void persistSettings({ ...values, language }, true)}
+            onValueChange={(language) => void persistSharedSettings({ ...values, language }, true)}
           />
+          {hasAnyLocal ? (
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 10,
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+                flexDirection: "row",
+                justifyContent: "flex-end",
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => {
+                  saveLocalMutation.mutate(EMPTY_LOCAL_HOST_OVERRIDES, {
+                    onSuccess: () =>
+                      toast.show(t("clearedLocalToast", { host: hostDisplayName }), {
+                        variant: "info",
+                      }),
+                  });
+                }}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface2,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "500" }}>
+                  {t("clearAllLocalBtn", { host: hostDisplayName })}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 
@@ -448,14 +720,14 @@ function PolicyStudioInner({
       <SettingsSection title={t("sectionPolicies", { count: values.policies.length })}>
         <View style={{ gap: 12 }}>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-            {t("sectionPoliciesHint")}
+            {t("sectionPoliciesHint", { host: hostDisplayName })}
           </Text>
 
           {/* Preset action bar */}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Pressable
               accessibilityRole="button"
-              disabled={settingsState.saving}
+              disabled={busy}
               onPress={() => handleAddFromPreset(0)}
               style={{
                 paddingHorizontal: 12,
@@ -471,7 +743,7 @@ function PolicyStudioInner({
 
             <Pressable
               accessibilityRole="button"
-              disabled={settingsState.saving}
+              disabled={busy}
               onPress={() => handleAddFromPreset(1)}
               style={{
                 paddingHorizontal: 12,
@@ -489,7 +761,7 @@ function PolicyStudioInner({
 
             <Pressable
               accessibilityRole="button"
-              disabled={settingsState.saving}
+              disabled={busy}
               onPress={() => handleAddFromPreset(2)}
               style={{
                 paddingHorizontal: 12,
@@ -507,7 +779,7 @@ function PolicyStudioInner({
 
             <Pressable
               accessibilityRole="button"
-              disabled={settingsState.saving}
+              disabled={busy}
               onPress={() => {
                 void settingsState.reset().then((ok) => {
                   if (ok) toast.show(t("resetToast"), { variant: "info" });
@@ -539,10 +811,17 @@ function PolicyStudioInner({
             </SettingsCard>
           ) : (
             values.policies.map((rule) => {
+              const localPatch = localOverrides.policies[rule.id];
+              const isLocallyOverridden = hasRuleLocalOverride(localOverrides, rule.id);
+              const effectiveRule =
+                effectiveSettings.policies.find((p) => p.id === rule.id) ?? rule;
+              const effectiveActive = effectiveSettings.enabled && effectiveRule.enabled;
+
               const extracted = extractTemplateSlots(rule.template);
               const cardProfileSlots = [
                 ...new Set([
                   ...Object.keys(rule.bindings.profiles),
+                  ...Object.keys(localPatch?.profiles ?? {}),
                   ...extracted.profileSlots,
                 ]),
               ];
@@ -554,11 +833,11 @@ function PolicyStudioInner({
               return (
                 <SettingsCard key={rule.id}>
                   <SettingsSwitch
-                    label={rule.name}
+                    label={t("ruleSharedEnabledLabel", { name: rule.name })}
                     hint={rule.description || rule.id}
                     value={rule.enabled}
-                    disabled={settingsState.saving}
-                    onValueChange={(enabled) => handleToggleRuleEnabled(rule.id, enabled)}
+                    disabled={busy}
+                    onValueChange={(enabled) => handleToggleSharedRuleEnabled(rule.id, enabled)}
                   />
 
                   {/* Scope & metadata pills */}
@@ -571,6 +850,40 @@ function PolicyStudioInner({
                       gap: 6,
                     }}
                   >
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: effectiveActive ? colors.statusSuccess : colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {effectiveActive ? t("badgeEffectiveOn") : t("badgeEffectiveOff")}
+                      </Text>
+                    </View>
+                    {isLocallyOverridden ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 6,
+                          backgroundColor: colors.surface2,
+                          borderWidth: 1,
+                          borderColor: colors.statusWarning,
+                        }}
+                      >
+                        <Text style={{ color: colors.statusWarning, fontSize: 11, fontWeight: "600" }}>
+                          {t("badgeLocalOverride", { host: hostDisplayName })}
+                        </Text>
+                      </View>
+                    ) : null}
                     <View
                       style={{
                         paddingHorizontal: 8,
@@ -635,20 +948,60 @@ function PolicyStudioInner({
                     ) : null}
                   </View>
 
-                  {/* Inline quick Profile selector for each profile slot */}
+                  {/* Per-rule This Host Switch Override */}
+                  <SettingsSelect
+                    label={t("ruleLocalEnabledLabel", { host: hostDisplayName })}
+                    value={encodeTriBool(localPatch?.enabled)}
+                    disabled={busy}
+                    options={[
+                      {
+                        label: rule.enabled ? t("inheritSharedOn") : t("inheritSharedOff"),
+                        value: "inherit",
+                      },
+                      { label: t("localForceOn", { host: hostDisplayName }), value: "true" },
+                      { label: t("localForceOff", { host: hostDisplayName }), value: "false" },
+                    ]}
+                    onValueChange={(raw) => {
+                      const decoded = decodeTriBool(raw);
+                      updateLocalRulePatch(rule.id, (prev) => {
+                        if (decoded === undefined) {
+                          delete prev.enabled;
+                        } else {
+                          prev.enabled = decoded;
+                        }
+                        return prev;
+                      });
+                    }}
+                  />
+
+                  {/* Shared & This-Host Profile selectors for each profile slot */}
                   {cardProfileSlots.map((slot) => {
-                    const { currentValue, options } = buildProfileSelectOptions(
+                    const sharedSelect = buildSharedProfileSelectOptions(
                       rule.bindings.profiles[slot],
                     );
+                    const hasLocalSlot = Boolean(localPatch && slot in localPatch.profiles);
+                    const localSelect = buildLocalProfileSelectOptions(
+                      rule.bindings.profiles[slot],
+                      localPatch?.profiles[slot],
+                      hasLocalSlot,
+                    );
                     return (
-                      <SettingsSelect
-                        key={slot}
-                        label={t("quickProfileSlotLabel", { slot })}
-                        value={currentValue}
-                        disabled={settingsState.saving}
-                        options={options}
-                        onValueChange={(val) => handleQuickProfileChange(rule.id, slot, val)}
-                      />
+                      <View key={slot}>
+                        <SettingsSelect
+                          label={t("sharedProfileSlotLabel", { slot })}
+                          value={sharedSelect.currentValue}
+                          disabled={busy}
+                          options={sharedSelect.options}
+                          onValueChange={(val) => handleSharedProfileChange(rule.id, slot, val)}
+                        />
+                        <SettingsSelect
+                          label={t("localProfileSlotLabel", { slot, host: hostDisplayName })}
+                          value={localSelect.currentValue}
+                          disabled={busy}
+                          options={localSelect.options}
+                          onValueChange={(val) => handleLocalProfileChange(rule.id, slot, val)}
+                        />
+                      </View>
                     );
                   })}
 
@@ -661,12 +1014,30 @@ function PolicyStudioInner({
                       borderTopColor: colors.border,
                       flexDirection: "row",
                       justifyContent: "flex-end",
+                      flexWrap: "wrap",
                       gap: 10,
                     }}
                   >
+                    {isLocallyOverridden ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={busy}
+                        onPress={() => updateLocalRulePatch(rule.id, () => null)}
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 6,
+                          borderRadius: 6,
+                          backgroundColor: colors.surface2,
+                        }}
+                      >
+                        <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                          {t("btnClearRuleLocal")}
+                        </Text>
+                      </Pressable>
+                    ) : null}
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => openEditorForRule(rule, false)}
+                      onPress={() => openEditorForRule(rule, false, localOverrides)}
                       style={{
                         paddingHorizontal: 12,
                         paddingVertical: 6,
@@ -763,8 +1134,13 @@ function PolicyStudioInner({
             onValueChange={setPreviewIsSubagent}
           />
 
+          <SettingsSwitch
+            label={t("previewIgnoreLocalLabel")}
+            value={previewIgnoreLocal}
+            onValueChange={setPreviewIgnoreLocal}
+          />
+
           <View style={{ padding: 16, gap: 10, borderTopWidth: 1, borderTopColor: colors.border }}>
-            {/* Per-policy status pills */}
             {previewQuery.data?.items && previewQuery.data.items.length > 0 ? (
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                 {previewQuery.data.items.map((item) => {
@@ -1097,7 +1473,7 @@ function PolicyStudioInner({
                 />
               </View>
 
-              {/* Workspace filters */}
+              {/* Shared Workspace filters */}
               <View style={{ gap: 6 }}>
                 <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("fieldWorkspacePatterns")}
@@ -1127,7 +1503,7 @@ function PolicyStudioInner({
                 />
               </View>
 
-              {/* Dynamic Profile Bindings */}
+              {/* Dynamic Shared Profile Bindings */}
               <View style={{ gap: 8 }}>
                 <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("sectionProfileSlots")}
@@ -1139,7 +1515,7 @@ function PolicyStudioInner({
                 {draftDetectedSlots.profileSlots.length > 0 ? (
                   <SettingsCard>
                     {draftDetectedSlots.profileSlots.map((slot) => {
-                      const { currentValue, options } = buildProfileSelectOptions(
+                      const { currentValue, options } = buildSharedProfileSelectOptions(
                         draft.bindings.profiles[slot],
                       );
                       return (
@@ -1218,7 +1594,7 @@ function PolicyStudioInner({
                 </View>
               </View>
 
-              {/* Dynamic Configurable Variables */}
+              {/* Dynamic Shared Variables */}
               <View style={{ gap: 8 }}>
                 <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("sectionVars")}
@@ -1348,7 +1724,93 @@ function PolicyStudioInner({
                 </View>
               </View>
 
-              {/* Prompt Template */}
+              {/* Host-Local Variable & Workspace Overrides (Unsynced) */}
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: colors.statusWarning,
+                  gap: 10,
+                }}
+              >
+                <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "700" }}>
+                  {t("sectionLocalModal", { host: hostDisplayName })}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  {t("sectionLocalModalHint", {
+                    path: localFilePath,
+                    host: hostDisplayName,
+                  })}
+                </Text>
+
+                {draftDetectedSlots.varKeys.map((varKey) => (
+                  <View key={`local-${varKey}`} style={{ gap: 4 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                      {t("localVarOverrideLabel", { key: varKey })}
+                    </Text>
+                    <TextInput
+                      value={localVarsDraft[varKey] ?? ""}
+                      onChangeText={(val) =>
+                        setLocalVarsDraft({
+                          ...localVarsDraft,
+                          [varKey]: val,
+                        })
+                      }
+                      multiline
+                      placeholder={draft.bindings.vars[varKey] ?? ""}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        minHeight: 60,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface0,
+                        color: colors.foreground,
+                        fontSize: 12,
+                        textAlignVertical: "top",
+                      }}
+                    />
+                  </View>
+                ))}
+
+                <SettingsCard>
+                  <SettingsSwitch
+                    label={t("localWorkspaceOverrideToggle", { host: hostDisplayName })}
+                    hint={t("localWorkspaceOverrideHint")}
+                    value={localWorkspacesEnabled}
+                    onValueChange={setLocalWorkspacesEnabled}
+                  />
+                </SettingsCard>
+
+                {localWorkspacesEnabled ? (
+                  <TextInput
+                    value={localWorkspacesText}
+                    onChangeText={setLocalWorkspacesText}
+                    multiline
+                    autoCapitalize="none"
+                    placeholder={"/home/hansong/projects/*\n!*/tmp/*"}
+                    placeholderTextColor={colors.foregroundMuted}
+                    style={{
+                      minHeight: 56,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface0,
+                      color: colors.foreground,
+                      fontSize: 12,
+                      textAlignVertical: "top",
+                    }}
+                  />
+                ) : null}
+              </View>
+
+              {/* Shared Prompt Template */}
               <View style={{ gap: 6 }}>
                 <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("sectionTemplate")}
@@ -1402,7 +1864,7 @@ function PolicyStudioInner({
 
                 <Pressable
                   accessibilityRole="button"
-                  disabled={settingsState.saving}
+                  disabled={busy}
                   onPress={() => void handleSaveEditorDraft()}
                   style={{
                     paddingHorizontal: 16,
@@ -1431,7 +1893,14 @@ function PolicyStudioInner({
 }
 
 export function AgentPoliciesSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
-  return <PolicyStudioInner theme={theme} layout={layout} hostId={host.id} />;
+  return (
+    <PolicyStudioInner
+      theme={theme}
+      layout={layout}
+      hostId={host.id}
+      hostLabel={host.label}
+    />
+  );
 }
 
 export function AgentPoliciesStudioScreen({ theme, layout, host, params }: PluginScreenProps) {
@@ -1440,6 +1909,7 @@ export function AgentPoliciesStudioScreen({ theme, layout, host, params }: Plugi
       theme={theme}
       layout={layout}
       hostId={host.id}
+      hostLabel={host.label}
       initialProvider={params.provider}
       initialCwd={params.cwd}
     />

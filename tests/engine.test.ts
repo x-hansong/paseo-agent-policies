@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { access, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   PARENT_AGENT_ID_LABEL,
@@ -17,10 +20,23 @@ import {
   isDelegatedSubagent,
   matchesProvider,
   matchesWorkspacePatterns,
+  mergeSettingsWithLocalOverrides,
   parseSessionOverrides,
 } from "../server/engine.ts";
-import { handleAgentOpenBefore } from "../server/handlers.ts";
-import { cycleDraftOverride, extractTemplateSlots } from "../client/overrides.ts";
+import { handleAgentOpenBefore, handlePreviewPolicies } from "../server/handlers.ts";
+import {
+  EMPTY_LOCAL_HOST_OVERRIDES,
+} from "../shared/settings.ts";
+import {
+  readLocalHostOverrides,
+  writeLocalHostOverrides,
+} from "../server/local-overrides.ts";
+import {
+  cycleDraftOverride,
+  extractTemplateSlots,
+  hasRuleLocalOverride,
+  mergeClientEffectiveSettings,
+} from "../client/overrides.ts";
 
 const SAMPLE_PROFILES: HostAgentProfile[] = [
   {
@@ -258,6 +274,7 @@ test("handleAgentOpenBefore skips history/background opens and appends prompt fo
     { ...baseReq, purpose: "history" },
     mockContext,
     mockSettings,
+    "/nonexistent/test-local-overrides.json",
   );
   assert.equal(historyRes, undefined);
 
@@ -266,11 +283,17 @@ test("handleAgentOpenBefore skips history/background opens and appends prompt fo
     { ...baseReq, background: true },
     mockContext,
     mockSettings,
+    "/nonexistent/test-local-overrides.json",
   );
   assert.equal(bgRes, undefined);
 
   // Interactive root open -> appends rendered policies while preserving existing entries
-  const interactiveRes = await handleAgentOpenBefore(baseReq, mockContext, mockSettings);
+  const interactiveRes = await handleAgentOpenBefore(
+    baseReq,
+    mockContext,
+    mockSettings,
+    "/nonexistent/test-local-overrides.json",
+  );
   assert.ok(interactiveRes);
   assert.equal(interactiveRes.appendSystemPrompt?.length, 2);
   assert.equal(interactiveRes.appendSystemPrompt?.[0], "Existing prompt");
@@ -313,4 +336,148 @@ test("client slot extraction and draft override cycling behave deterministically
     true,
   );
   assert.equal(codexSecond, null);
+});
+
+test("local host overrides persist cleanly, prune empty entries, and enforce 3-tier precedence (Session > Local > Shared)", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "paseo-policies-test-"));
+  const localFile = path.join(tempDir, "agent-policies.local.json");
+
+  try {
+    // 1. Missing file returns empty overrides without throwing
+    const initial = await readLocalHostOverrides(localFile);
+    assert.deepEqual(initial.overrides, EMPTY_LOCAL_HOST_OVERRIDES);
+
+    // 2. Shared baseline has unbound monitor profile; write a host-local override binding "Sol" and custom var
+    const saved = await writeLocalHostOverrides(
+      {
+        version: 1,
+        policies: {
+          "delegate-long-monitors": {
+            profiles: {
+              monitor: { id: "prof_linux_sol", name: "Sol" },
+            },
+            vars: {
+              delegated_scenes: "- Linux-only GPU H3 rendering monitor",
+            },
+          },
+          "empty-rule-to-prune": {
+            profiles: {},
+            vars: {},
+          },
+        },
+      },
+      localFile,
+    );
+
+    assert.equal("empty-rule-to-prune" in saved.overrides.policies, false);
+    assert.equal(hasRuleLocalOverride(saved.overrides, "delegate-long-monitors"), true);
+
+    // 3. Server & client merges agree identically
+    const serverMerged = mergeSettingsWithLocalOverrides(
+      DEFAULT_AGENT_POLICIES_SETTINGS,
+      saved.overrides,
+    );
+    const clientMerged = mergeClientEffectiveSettings(
+      DEFAULT_AGENT_POLICIES_SETTINGS,
+      saved.overrides,
+    );
+    assert.deepEqual(serverMerged, clientMerged);
+
+    const mockSettings = {
+      async read() {
+        return {
+          status: "ready" as const,
+          revision: "rev1",
+          values: DEFAULT_AGENT_POLICIES_SETTINGS,
+        };
+      },
+      subscribe: () => () => {},
+    };
+    const mockContext = {
+      paseo: {
+        config: {
+          async get() {
+            return { config: { agentProfiles: SAMPLE_PROFILES } };
+          },
+        },
+      },
+    } as unknown as Parameters<typeof handlePreviewPolicies>[1];
+
+    // 4. Preview with local overrides uses host-local Profile "Sol" and Linux-only var
+    const withLocal = await handlePreviewPolicies(
+      {
+        provider: "better-paseo-antigravity",
+        cwd: "/home/hansong/projects/video-workbench",
+        workspaceId: null,
+        agentId: "preview-1",
+        isSubagent: false,
+        ignoreLocalOverrides: false,
+        overrides: {},
+      },
+      mockContext,
+      mockSettings,
+      localFile,
+    );
+    assert.equal(withLocal.matchedCount, 1);
+    assert.match(withLocal.injectedPrompt ?? "", /"codex\/gpt-6\.1-sol"/);
+    assert.match(withLocal.injectedPrompt ?? "", /Linux-only GPU H3 rendering monitor/);
+
+    // 5. Preview with ignoreLocalOverrides=true shows the shared baseline (unbound profile)
+    const sharedOnly = await handlePreviewPolicies(
+      {
+        provider: "better-paseo-antigravity",
+        cwd: "/home/hansong/projects/video-workbench",
+        workspaceId: null,
+        agentId: "preview-1",
+        isSubagent: false,
+        ignoreLocalOverrides: true,
+        overrides: {},
+      },
+      mockContext,
+      mockSettings,
+      localFile,
+    );
+    assert.equal(sharedOnly.matchedCount, 1);
+    assert.doesNotMatch(sharedOnly.injectedPrompt ?? "", /"codex\/gpt-6\.1-sol"/);
+    assert.equal(sharedOnly.items[0]?.resolvedProfiles.monitor?.status, "unbound");
+
+    // 6. Session Composer override ("disable") still wins over Local Host Override ("enabled: true")
+    await writeLocalHostOverrides(
+      {
+        version: 1,
+        enabled: true,
+        policies: {
+          "delegate-long-monitors": {
+            enabled: true,
+            profiles: { monitor: { id: "prof_linux_sol", name: "Sol" } },
+            vars: {},
+          },
+        },
+      },
+      localFile,
+    );
+
+    const mutedInSession = await handlePreviewPolicies(
+      {
+        provider: "better-paseo-antigravity",
+        cwd: "/home/hansong/projects/video-workbench",
+        workspaceId: null,
+        agentId: "preview-1",
+        isSubagent: false,
+        ignoreLocalOverrides: false,
+        overrides: { "delegate-long-monitors": "disable" },
+      },
+      mockContext,
+      mockSettings,
+      localFile,
+    );
+    assert.equal(mutedInSession.matchedCount, 0);
+    assert.equal(mutedInSession.items[0]?.reason, "forced-off");
+
+    // 7. Clearing all local overrides removes the local file cleanly from disk
+    await writeLocalHostOverrides(EMPTY_LOCAL_HOST_OVERRIDES, localFile);
+    await assert.rejects(() => access(localFile));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });

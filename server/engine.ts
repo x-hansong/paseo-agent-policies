@@ -9,6 +9,7 @@ import {
 } from "../shared/contracts.ts";
 import type {
   AgentPoliciesSettings,
+  LocalHostOverrides,
   PolicyProfileRef,
   PolicyRule,
 } from "../shared/settings.ts";
@@ -40,6 +41,50 @@ export interface ResolvedProfileSlot {
   matchedName: string | null;
   providerSpec: string | null;
   renderedText: string;
+}
+
+export function mergeSettingsWithLocalOverrides(
+  shared: AgentPoliciesSettings,
+  local: LocalHostOverrides | undefined | null,
+): AgentPoliciesSettings {
+  if (!local) return shared;
+
+  const hasMasterOverride = local.enabled !== undefined;
+  const localPolicies = local.policies ?? {};
+  if (!hasMasterOverride && Object.keys(localPolicies).length === 0) {
+    return shared;
+  }
+
+  return {
+    ...shared,
+    enabled: local.enabled !== undefined ? local.enabled : shared.enabled,
+    policies: shared.policies.map((rule) => {
+      const patch = localPolicies[rule.id];
+      if (!patch) return rule;
+
+      return {
+        ...rule,
+        enabled: patch.enabled !== undefined ? patch.enabled : rule.enabled,
+        scope: {
+          ...rule.scope,
+          workspacePatterns:
+            patch.workspacePatterns !== undefined
+              ? [...patch.workspacePatterns]
+              : rule.scope.workspacePatterns,
+        },
+        bindings: {
+          profiles: {
+            ...rule.bindings.profiles,
+            ...patch.profiles,
+          },
+          vars: {
+            ...rule.bindings.vars,
+            ...patch.vars,
+          },
+        },
+      };
+    }),
+  };
 }
 
 export function isDelegatedSubagent(

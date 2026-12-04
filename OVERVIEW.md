@@ -22,7 +22,9 @@ Open **Settings → Plugins → Agent Policies** (or run **Manage Agent Policies
 
 ## Capabilities, data, and limits
 
-- **Settings storage**: Policies and preferences are stored on the daemon host through Paseo's plugin settings store (`$PASEO_HOME/plugin-settings/paseo-agent-policies/`), compatible with multi-host settings synchronization.
+- **Settings storage (two-layer multi-host model)**:
+  - **Shared baseline**: Stored through Paseo's plugin settings store (`$PASEO_HOME/plugin-settings/paseo-agent-policies/`), so tools such as Fleet Sync synchronize your policy library across machines automatically.
+  - **Local host overrides**: Stored outside the synced plugin-settings folder in `~/.config/paseo/agent-policies.local.json` (respecting `XDG_CONFIG_HOME`). Each machine can override the master switch, individual rule switches, `{{profile:<slot>}}` bindings, `{{var:<key>}}` variables, or workspace filters locally without causing multi-host sync conflicts. Effective precedence is `Session Composer Override > Local Host Override > Shared Baseline`.
 - **Data read**: Reads configured Paseo agent profiles (`paseo.config.get()`) and provider availability (`paseo.providers.snapshot()`) on the selected daemon host to populate dropdowns and expand `{{profile:<slot>}}` bindings. Makes no external network requests.
 - **Session metadata**: Per-session draft overrides created from the composer control are stored in `agent.metadata["paseo-agent-policies.overrides"]`.
 - **Limits**: Automatic system prompt injection runs when a session opens or reopens (`agent.open.before`). Toggling a policy mid-conversation on an already-open session does not rewrite its initial system prompt until the session reopens; use the `Policies` composer control, `+ → Agent policy`, or `/policies <id>` to attach a policy immediately to the current turn. Up to 64 policy rules are supported per host.

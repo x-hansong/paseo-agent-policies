@@ -4,6 +4,7 @@ import {
   defineRpc,
 } from "@getpaseo/plugin";
 import { z } from "zod";
+import { localHostOverridesSchema } from "./settings.ts";
 
 /** Stored on `agent.metadata[POLICY_OVERRIDES_METADATA_KEY]` as `Record<policyId, "enable" | "disable">`. */
 export const POLICY_OVERRIDES_METADATA_KEY = "paseo-agent-policies.overrides";
@@ -88,6 +89,7 @@ export const previewPoliciesRpc = defineRpc({
     workspaceId: z.string().nullable().default(null),
     agentId: z.string().default("preview-agent"),
     isSubagent: z.boolean().default(false),
+    ignoreLocalOverrides: z.boolean().default(false),
     overrides: sessionPolicyOverridesMapSchema.default({}),
   }),
   output: z.object({
@@ -95,6 +97,27 @@ export const previewPoliciesRpc = defineRpc({
     matchedCount: z.number().int(),
     items: z.array(policyEvaluationItemSchema),
   }),
+});
+
+export const localOverridesSnapshotSchema = z.object({
+  hostname: z.string(),
+  filePath: z.string(),
+  overrides: localHostOverridesSchema,
+});
+export type LocalOverridesSnapshot = z.output<typeof localOverridesSnapshotSchema>;
+
+export const readLocalOverridesRpc = defineRpc({
+  name: "policies.read-local-overrides",
+  input: z.object({}),
+  output: localOverridesSnapshotSchema,
+});
+
+export const writeLocalOverridesRpc = defineRpc({
+  name: "policies.write-local-overrides",
+  input: z.object({
+    overrides: localHostOverridesSchema,
+  }),
+  output: localOverridesSnapshotSchema,
 });
 
 export const searchPolicyAttachmentsRpc = defineRpc({

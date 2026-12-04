@@ -3,7 +3,66 @@ import {
   type SessionPolicyOverride,
   type SessionPolicyOverridesMap,
 } from "../shared/contracts.ts";
-import type { PolicyRule } from "../shared/settings.ts";
+import type {
+  AgentPoliciesSettings,
+  LocalHostOverrides,
+  PolicyRule,
+} from "../shared/settings.ts";
+
+export function mergeClientEffectiveSettings(
+  shared: AgentPoliciesSettings,
+  local: LocalHostOverrides | undefined | null,
+): AgentPoliciesSettings {
+  if (!local) return shared;
+  const localPolicies = local.policies ?? {};
+  if (local.enabled === undefined && Object.keys(localPolicies).length === 0) {
+    return shared;
+  }
+
+  return {
+    ...shared,
+    enabled: local.enabled !== undefined ? local.enabled : shared.enabled,
+    policies: shared.policies.map((rule) => {
+      const patch = localPolicies[rule.id];
+      if (!patch) return rule;
+      return {
+        ...rule,
+        enabled: patch.enabled !== undefined ? patch.enabled : rule.enabled,
+        scope: {
+          ...rule.scope,
+          workspacePatterns:
+            patch.workspacePatterns !== undefined
+              ? [...patch.workspacePatterns]
+              : rule.scope.workspacePatterns,
+        },
+        bindings: {
+          profiles: {
+            ...rule.bindings.profiles,
+            ...patch.profiles,
+          },
+          vars: {
+            ...rule.bindings.vars,
+            ...patch.vars,
+          },
+        },
+      };
+    }),
+  };
+}
+
+export function hasRuleLocalOverride(
+  local: LocalHostOverrides | undefined | null,
+  policyId: string,
+): boolean {
+  const patch = local?.policies?.[policyId];
+  if (!patch) return false;
+  return (
+    patch.enabled !== undefined ||
+    Object.keys(patch.profiles ?? {}).length > 0 ||
+    Object.keys(patch.vars ?? {}).length > 0 ||
+    patch.workspacePatterns !== undefined
+  );
+}
 
 export function readOverridesFromMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
@@ -37,16 +96,16 @@ export function matchesProviderClientSide(
 }
 
 export function cycleDraftOverride(
-  rule: PolicyRule,
+  effectiveRule: PolicyRule,
   currentOverride: SessionPolicyOverride | undefined,
   currentProvider: string | null,
-  masterEnabled: boolean,
+  effectiveMasterEnabled: boolean,
 ): SessionPolicyOverride | null {
   const autoMatches =
-    masterEnabled &&
-    rule.enabled &&
-    rule.scope.agentRole !== "subagents-only" &&
-    matchesProviderClientSide(rule.scope.providers, currentProvider);
+    effectiveMasterEnabled &&
+    effectiveRule.enabled &&
+    effectiveRule.scope.agentRole !== "subagents-only" &&
+    matchesProviderClientSide(effectiveRule.scope.providers, currentProvider);
 
   if (!currentOverride) {
     return autoMatches ? "disable" : "enable";

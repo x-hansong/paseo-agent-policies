@@ -22,6 +22,8 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 
 ## 数据读写与边界限制
 
-- **配置存储**：所有策略保存在 Paseo 标准插件设置目录（`$PASEO_HOME/plugin-settings/paseo-agent-policies/`），可直接配合 `paseo-fleet-sync` 跨多台主机同步。
+- **双层配置存储（兼顾多机同步与单机定制）**：
+  - **跨机共享基线层**：保存在 Paseo 标准插件设置目录（`$PASEO_HOME/plugin-settings/paseo-agent-policies/`），可直接配合 `paseo-fleet-sync` 在多台主机间自动同步策略模板与默认规则。
+  - **本机专属覆盖层**：保存在同步目录之外的 `~/.config/paseo/agent-policies.local.json`（遵循 `XDG_CONFIG_HOME`）。每台机器可独立覆盖总开关、单条策略开关、`{{profile:<槽位>}}` 绑定、`{{var:<变量>}}` 或工作区目录过滤，完全不改动同步文件、零 Git 冲突。生效优先级为：`单会话 Composer 覆盖 > 本机专属覆盖 > 跨机共享基线`。
 - **读取范围**：仅在本机 Daemon 内读取 `agentProfiles` 与 Provider 列表用于下拉选择和模板预展开，不发起任何外部网络请求。
 - **已知边界**：`agent.open.before` 仅在会话打开或重开时计算 System Prompt；对已打开的活跃会话如需在本轮临时追加新策略，请使用输入框 `策略` 控件、`+` 附件源或 `/policies <策略ID>` 单轮挂载。每个主机最多支持配置 64 条策略。

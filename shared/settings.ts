@@ -222,6 +222,29 @@ export type AgentPoliciesSettings = z.output<typeof agentPoliciesSettingsSchema>
 export const DEFAULT_AGENT_POLICIES_SETTINGS: AgentPoliciesSettings =
   agentPoliciesSettingsSchema.parse({});
 
+export const localPolicyRuleOverrideSchema = z.object({
+  /** Override whether this policy is enabled on this host (`undefined` = follow shared baseline). */
+  enabled: z.boolean().optional(),
+  /** Host-local `{{profile:<slot>}}` overrides (only keys present override shared slots). */
+  profiles: z.record(z.string().min(1).max(64), policyProfileRefSchema).default({}),
+  /** Host-local `{{var:<key>}}` overrides (only keys present override shared variables). */
+  vars: z.record(z.string().min(1).max(64), z.string().max(32000)).default({}),
+  /** Optional host-local workspace filter override (`undefined` = follow shared baseline). */
+  workspacePatterns: z.array(z.string().trim().min(1).max(400)).max(32).optional(),
+});
+export type LocalPolicyRuleOverride = z.output<typeof localPolicyRuleOverrideSchema>;
+
+export const localHostOverridesSchema = z.object({
+  version: z.literal(1).default(1),
+  /** Optional master switch override on this host (`undefined` = follow shared `settings.enabled`). */
+  enabled: z.boolean().optional(),
+  /** Per-policy local overrides keyed by `policy.id`. */
+  policies: z.record(z.string().min(1).max(80), localPolicyRuleOverrideSchema).default({}),
+});
+export type LocalHostOverrides = z.output<typeof localHostOverridesSchema>;
+
+export const EMPTY_LOCAL_HOST_OVERRIDES: LocalHostOverrides = localHostOverridesSchema.parse({});
+
 export const agentPoliciesSettings = defineSettings({
   id: "agent-policies",
   scope: "host",

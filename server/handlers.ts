@@ -8,8 +8,10 @@ import type {
 import type {
   inspectEnvironmentRpc,
   previewPoliciesRpc,
+  readLocalOverridesRpc,
   renderPolicyAttachmentRpc,
   searchPolicyAttachmentsRpc,
+  writeLocalOverridesRpc,
 } from "../shared/contracts.ts";
 import {
   type AgentPoliciesSettings,
@@ -21,8 +23,10 @@ import {
   evaluatePolicies,
   formatPolicyAttachmentItem,
   isDelegatedSubagent,
+  mergeSettingsWithLocalOverrides,
   parseSessionOverrides,
 } from "./engine.ts";
+import { readLocalHostOverrides, writeLocalHostOverrides } from "./local-overrides.ts";
 
 export type PoliciesSettingsHandle = PluginSettings<typeof agentPoliciesSettingsSchema>;
 
@@ -42,6 +46,17 @@ export async function readPoliciesSettings(
     );
   }
   return DEFAULT_AGENT_POLICIES_SETTINGS;
+}
+
+export async function readEffectiveSettings(
+  settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
+): Promise<AgentPoliciesSettings> {
+  const [shared, localSnap] = await Promise.all([
+    readPoliciesSettings(settingsHandle),
+    readLocalHostOverrides(localOverridesPath),
+  ]);
+  return mergeSettingsWithLocalOverrides(shared, localSnap.overrides);
 }
 
 export async function fetchHostProfiles(
@@ -75,18 +90,19 @@ export async function handleAgentOpenBefore(
   request: PluginSessionOpenRequest,
   context: PluginHookContext,
   settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
 ): Promise<PluginSessionOpenRequest | undefined> {
   if (request.purpose === "history" || request.background) {
     return undefined;
   }
 
-  const [settings, profiles] = await Promise.all([
-    readPoliciesSettings(settingsHandle),
+  const [effectiveSettings, profiles] = await Promise.all([
+    readEffectiveSettings(settingsHandle, localOverridesPath),
     fetchHostProfiles(context.paseo),
   ]);
 
   const evaluation = evaluatePolicies(
-    settings,
+    effectiveSettings,
     {
       agentId: request.agentId,
       workspaceId: request.workspaceId ?? null,
@@ -132,7 +148,6 @@ export async function handleInspectEnvironment(
     });
   }
 
-  // Ensure common Antigravity provider IDs remain selectable even before first provider probe.
   for (const fallback of [
     { provider: "better-paseo-antigravity", label: "Better Paseo Antigravity" },
     { provider: "antigravity", label: "Antigravity" },
@@ -162,18 +177,38 @@ export async function handleInspectEnvironment(
   };
 }
 
+export async function handleReadLocalOverrides(
+  _input: RpcInput<typeof readLocalOverridesRpc>,
+  localOverridesPath?: string,
+): Promise<RpcOutput<typeof readLocalOverridesRpc>> {
+  return readLocalHostOverrides(localOverridesPath);
+}
+
+export async function handleWriteLocalOverrides(
+  input: RpcInput<typeof writeLocalOverridesRpc>,
+  localOverridesPath?: string,
+): Promise<RpcOutput<typeof writeLocalOverridesRpc>> {
+  return writeLocalHostOverrides(input.overrides, localOverridesPath);
+}
+
 export async function handlePreviewPolicies(
   input: RpcInput<typeof previewPoliciesRpc>,
   context: PluginHandlerContext,
   settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
 ): Promise<RpcOutput<typeof previewPoliciesRpc>> {
-  const [settings, profiles] = await Promise.all([
+  const [sharedSettings, localSnap, profiles] = await Promise.all([
     readPoliciesSettings(settingsHandle),
+    readLocalHostOverrides(localOverridesPath),
     fetchHostProfiles(context.paseo),
   ]);
 
+  const effective = input.ignoreLocalOverrides
+    ? sharedSettings
+    : mergeSettingsWithLocalOverrides(sharedSettings, localSnap.overrides);
+
   return evaluatePolicies(
-    settings,
+    effective,
     {
       agentId: input.agentId,
       workspaceId: input.workspaceId,
@@ -190,16 +225,17 @@ export async function handleSearchPolicyAttachments(
   input: RpcInput<typeof searchPolicyAttachmentsRpc>,
   context: PluginHandlerContext,
   settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
 ): Promise<RpcOutput<typeof searchPolicyAttachmentsRpc>> {
-  const [settings, profiles] = await Promise.all([
-    readPoliciesSettings(settingsHandle),
+  const [effective, profiles] = await Promise.all([
+    readEffectiveSettings(settingsHandle, localOverridesPath),
     fetchHostProfiles(context.paseo),
   ]);
 
   const query = input.query.trim().toLowerCase();
   const terms = query ? query.split(/\s+/).filter(Boolean) : [];
 
-  const matching = settings.policies
+  const matching = effective.policies
     .filter((policy) => {
       if (terms.length === 0) return true;
       const haystack = [
@@ -240,13 +276,14 @@ export async function handleRenderPolicyAttachment(
   input: RpcInput<typeof renderPolicyAttachmentRpc>,
   context: PluginHandlerContext,
   settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
 ): Promise<RpcOutput<typeof renderPolicyAttachmentRpc>> {
-  const [settings, profiles] = await Promise.all([
-    readPoliciesSettings(settingsHandle),
+  const [effective, profiles] = await Promise.all([
+    readEffectiveSettings(settingsHandle, localOverridesPath),
     fetchHostProfiles(context.paseo),
   ]);
 
-  const policy = settings.policies.find(
+  const policy = effective.policies.find(
     (p) => p.id.toLowerCase() === input.policyId.trim().toLowerCase(),
   );
   if (!policy) {
