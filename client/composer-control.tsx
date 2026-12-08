@@ -21,7 +21,7 @@ import {
 import { usePoliciesI18n } from "./i18n";
 import {
   cycleDraftOverride,
-  matchesProviderClientSide,
+  isRuleEffectiveForComposer,
   mergeClientEffectiveSettings,
   readOverridesFromMetadata,
   summarizeScopeLabel,
@@ -73,45 +73,60 @@ export function createComposerPoliciesControl(
       [composer.attachments],
     );
 
-    const activeBadgeCount = useMemo(() => {
-      if (isRunningAgent) {
-        return attachedIds.size;
-      }
+    const sessionActiveCount = useMemo(() => {
       let count = 0;
       for (const rule of settings.policies) {
-        const ov = overrides[rule.id];
-        if (ov === "enable") {
-          count += 1;
-          continue;
-        }
-        if (ov === "disable") continue;
-        if (
-          settings.enabled &&
-          rule.enabled &&
-          rule.scope.agentRole !== "subagents-only" &&
-          matchesProviderClientSide(rule.scope.providers, composer.agent.provider)
-        ) {
+        const { effectiveOn } = isRuleEffectiveForComposer(
+          rule,
+          overrides[rule.id],
+          composer.agent.provider,
+          settings.enabled,
+        );
+        if (effectiveOn) {
           count += 1;
         }
       }
       return count;
     }, [
-      isRunningAgent,
-      attachedIds,
       settings.policies,
       settings.enabled,
       overrides,
       composer.agent.provider,
     ]);
 
-    const controlTitle =
-      activeBadgeCount > 0
-        ? t("composerControlWithCount", { count: activeBadgeCount })
+    const attachedCount = attachedIds.size;
+    const hasActiveIndicator = isRunningAgent
+      ? sessionActiveCount > 0 || attachedCount > 0
+      : sessionActiveCount > 0;
+
+    const controlTitle = useMemo(() => {
+      if (isRunningAgent) {
+        if (sessionActiveCount > 0 && attachedCount > 0) {
+          return t("composerControlRunningWithAttachments", {
+            active: sessionActiveCount,
+            attached: attachedCount,
+          });
+        }
+        const total = sessionActiveCount + attachedCount;
+        return total > 0
+          ? t("composerControlWithCount", { count: total })
+          : t("composerControlTitle");
+      }
+      return sessionActiveCount > 0
+        ? t("composerControlWithCount", { count: sessionActiveCount })
         : t("composerControlTitle");
+    }, [isRunningAgent, sessionActiveCount, attachedCount, t]);
 
     const buildItemForRule = useCallback(
       (rule: PolicyRule): PolicyComboItem => {
         const scopeText = summarizeScopeLabel(rule, t("badgeAllProviders"));
+        const ov = overrides[rule.id];
+        const { autoOn, effectiveOn } = isRuleEffectiveForComposer(
+          rule,
+          ov,
+          composer.agent.provider,
+          settings.enabled,
+        );
 
         if (isRunningAgent) {
           const isAttached = attachedIds.has(rule.id);
@@ -119,21 +134,15 @@ export function createComposerPoliciesControl(
             id: `policy:${rule.id}`,
             kind: "policy",
             policyId: rule.id,
-            label: `${isAttached ? "✓ " : ""}${rule.name}`,
+            label: `${isAttached ? "+ " : effectiveOn ? "✓ " : "○ "}${rule.name}`,
             description: isAttached
               ? t("composerAgentAttachedHint")
-              : t("composerAgentAttachHint", { scope: scopeText }),
+              : effectiveOn
+                ? t("composerAgentAutoActiveHint", { scope: scopeText })
+                : t("composerAgentAttachHint", { scope: scopeText }),
           };
         }
 
-        const ov = overrides[rule.id];
-        const autoOn =
-          settings.enabled &&
-          rule.enabled &&
-          rule.scope.agentRole !== "subagents-only" &&
-          matchesProviderClientSide(rule.scope.providers, composer.agent.provider);
-
-        const effectiveOn = ov === "enable" ? true : ov === "disable" ? false : autoOn;
         const description =
           ov === "enable"
             ? t("composerDraftForcedOn")
@@ -272,13 +281,13 @@ export function createComposerPoliciesControl(
 
     const currentValue = useMemo<ComboboxItem | null>(
       () =>
-        activeBadgeCount > 0
+        hasActiveIndicator
           ? {
               id: "active-summary",
               label: controlTitle,
             }
           : null,
-      [activeBadgeCount, controlTitle],
+      [hasActiveIndicator, controlTitle],
     );
 
     return (

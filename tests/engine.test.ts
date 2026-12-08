@@ -38,6 +38,8 @@ import {
   cycleDraftOverride,
   extractTemplateSlots,
   hasRuleLocalOverride,
+  isRuleEffectiveForComposer,
+  matchesProviderClientSide,
   mergeClientEffectiveSettings,
 } from "../client/overrides.ts";
 
@@ -82,6 +84,8 @@ test("default monitor delegation policy matches Antigravity root session and pre
   assert.match(result.injectedPrompt, /run_workflow/);
   assert.match(result.injectedPrompt, /create_agent/);
   assert.match(result.injectedPrompt, /end_turn/);
+  assert.match(result.injectedPrompt, /50%–70%/);
+  assert.match(result.injectedPrompt, /单条后台脚本\/循环/);
 });
 
 test("root-only guard prevents recursive injection into delegated Paseo subagents", () => {
@@ -579,4 +583,36 @@ test("profile pre-expansion includes normalized notes when present and omits whe
   const reviewSlots = extractTemplateSlots(DEFAULT_INDEPENDENT_REVIEW_POLICY.template);
   assert.deepEqual(reviewSlots.profileSlots, ["reviewer"]);
   assert.deepEqual(reviewSlots.varKeys, ["review_triggers", "review_constraints"]);
+});
+
+test("provider matching supports better-paseo-antigravity-custom, wildcards, and composer active-session parity", () => {
+  // Default preset includes better-paseo-antigravity-custom
+  assert.equal(
+    matchesProvider(DEFAULT_MONITOR_DELEGATION_POLICY.scope.providers, "better-paseo-antigravity-custom/gemini-4-neon"),
+    true,
+  );
+  assert.equal(
+    matchesProviderClientSide(DEFAULT_MONITOR_DELEGATION_POLICY.scope.providers, "better-paseo-antigravity-custom"),
+    true,
+  );
+
+  // Wildcard matching on both server and client
+  assert.equal(matchesProvider(["better-paseo-*"], "better-paseo-antigravity-custom/gemini-4"), true);
+  assert.equal(matchesProviderClientSide(["better-paseo-*"], "better-paseo-antigravity-custom"), true);
+  assert.equal(matchesProvider(["better-paseo-*"], "codex/gpt-6.2-sol"), false);
+  assert.equal(matchesProviderClientSide(["better-paseo-*"], "codex"), false);
+
+  // Composer effective evaluation mirrors auto-injection and session overrides
+  assert.deepEqual(
+    isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, undefined, "better-paseo-antigravity", true),
+    { autoOn: true, effectiveOn: true },
+  );
+  assert.deepEqual(
+    isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, "disable", "better-paseo-antigravity", true),
+    { autoOn: true, effectiveOn: false },
+  );
+  assert.deepEqual(
+    isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, "enable", "codex", true),
+    { autoOn: false, effectiveOn: true },
+  );
 });

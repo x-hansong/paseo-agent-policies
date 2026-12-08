@@ -16,6 +16,7 @@ export const EN_MESSAGES = {
   commandOpenAgent: "Agent Policies & Prompt Preview",
   composerControlTitle: "Policies",
   composerControlWithCount: "Policies ({{count}})",
+  composerControlRunningWithAttachments: "Policies ({{active}}+{{attached}})",
 
   // Loading & error
   settingsLoadError: "Failed to load Agent Policies settings: {{error}}",
@@ -36,7 +37,8 @@ export const EN_MESSAGES = {
   composerDraftForcedOff: "Muted for this new session (tap to restore auto)",
   composerDraftResetLabel: "Reset session policy overrides",
   composerDraftResetDesc: "Clear manual overrides ({{count}}) and follow host rules",
-  composerAgentAttachHint: "Tap to attach rendered policy to this turn · {{scope}}",
+  composerAgentAutoActiveHint: "Active for session · tap to also attach to this turn · {{scope}}",
+  composerAgentAttachHint: "Not auto-injected · tap to attach to this turn · {{scope}}",
   composerAgentAttachedHint: "Attached to this turn (tap to remove)",
   composerOpenStudioLabel: "Open Agent Policies Studio…",
   composerOpenStudioDesc: "Edit shared policies, set host-local Profiles, or preview prompt",
@@ -168,6 +170,7 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   commandOpenAgent: "Agent 策略配置与注入预览",
   composerControlTitle: "策略",
   composerControlWithCount: "策略 ({{count}})",
+  composerControlRunningWithAttachments: "策略 ({{active}}+{{attached}})",
 
   // Loading & error
   settingsLoadError: "加载策略配置失败：{{error}}",
@@ -188,7 +191,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   composerDraftForcedOff: "当前新会话已静音跳过（点击恢复自动）",
   composerDraftResetLabel: "重置当前会话策略覆盖",
   composerDraftResetDesc: "清除手动覆盖（{{count}} 项），恢复按本机合并策略自动匹配",
-  composerAgentAttachHint: "点击将预展开后的策略作为附件挂入本轮消息 · {{scope}}",
+  composerAgentAutoActiveHint: "会话已匹配自动注入 · 点击可额外挂入本轮 · {{scope}}",
+  composerAgentAttachHint: "未自动注入 · 点击将策略挂入本轮消息 · {{scope}}",
   composerAgentAttachedHint: "已挂载到本轮消息（点击移除）",
   composerOpenStudioLabel: "打开 Agent 策略工作台…",
   composerOpenStudioDesc: "编辑共享策略、设置本机专属 Profile 覆盖或预览提示词",

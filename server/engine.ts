@@ -114,6 +114,15 @@ export function parseSessionOverrides(
   return cleaned;
 }
 
+function matchProviderPattern(candidate: string, target: string): boolean {
+  if (!candidate.includes("*")) return false;
+  const regexBody = candidate
+    .split("*")
+    .map((segment) => escapeRegex(segment))
+    .join(".*");
+  return new RegExp(`^${regexBody}$`, "i").test(target);
+}
+
 export function matchesProvider(
   allowedProviders: readonly string[],
   actualProvider: string,
@@ -126,6 +135,15 @@ export function matchesProvider(
     const candidate = raw.trim().toLowerCase();
     if (!candidate) continue;
     if (candidate === "*") return true;
+    if (candidate.includes("*")) {
+      if (
+        matchProviderPattern(candidate, normalizedActual) ||
+        (!candidate.includes("/") && matchProviderPattern(candidate, actualBase))
+      ) {
+        return true;
+      }
+      continue;
+    }
     const candidateBase = candidate.split("/")[0] ?? candidate;
     if (
       candidate === normalizedActual ||

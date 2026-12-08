@@ -282,6 +282,7 @@ function PolicyStudioInner({
     const seen = new Set<string>([
       "*",
       "better-paseo-antigravity",
+      "better-paseo-antigravity-custom",
       "antigravity",
       "claude",
       "codex",

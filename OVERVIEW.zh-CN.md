@@ -10,9 +10,9 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 - `{{var:<变量名>}}`：将常改的耗时场景清单、附加约束拆分为独立可编辑变量，无需频繁改动主模板结构。
 - `{{agent.provider}}`、`{{agent.cwd}}`、`{{agent.workspaceId}}`、`{{agent.id}}`：注入当前会话上下文信息。
 
-插件内置 4 套去模型化的角色预设，方便按职责绑定不同 Paseo Profile：默认启用的「耗时监控委托（防打断）」（`delegate-long-monitors` / `{{profile:monitor}}`）仅对 `better-paseo-antigravity` 与 `antigravity` 顶层主 Agent 生效，完整保留内置 `invoke_subagent` / `run_workflow` 与常规短命令，仅将外部阻塞轮询委托给独立子 Agent 并立即 `end_turn`；「杂活与批量任务分流」（`delegate-routine-chores` / `{{profile:chore}}`）用于将高噪音只读日志排查、完整测试矩阵定位、外部调研与跨仓盘点分流给独立子 Agent；「独立只读审查与诊断」（`delegate-independent-review` / `{{profile:reviewer}}`）提供低打扰的跨模型只读 Code Review 与根因诊断；以及「通用行为与工作区策略」（`custom-behavior-policy`）。所有委托预设均通过 `root-only` 杜绝子 Agent 递归套娃。
+插件内置 4 套去模型化的角色预设，方便按职责绑定不同 Paseo Profile：默认启用的「耗时监控委托（防打断）」（`delegate-long-monitors` / `{{profile:monitor}}`）面向 `better-paseo-antigravity`、`better-paseo-antigravity-custom` 与 `antigravity` 顶层主 Agent，完整保留内置 `invoke_subagent` / `run_workflow` 与常规短命令，将外部阻塞等待按预估耗时（ETA）首轮等待、分档低频间隔与单脚本本地循环委托给独立子 Agent 并立即 `end_turn`；「杂活与批量任务分流」（`delegate-routine-chores` / `{{profile:chore}}`）用于将高噪音只读日志排查、完整测试矩阵定位、外部调研与跨仓盘点分流给独立子 Agent；「独立只读审查与诊断」（`delegate-independent-review` / `{{profile:reviewer}}`）提供低打扰的跨模型只读 Code Review 与根因诊断；以及「通用行为与工作区策略」（`custom-behavior-policy`）。所有委托预设均通过 `root-only` 杜绝子 Agent 递归套娃。
 
-对于**已经打开的老会话**，可通过输入框工具栏的 `策略 (Policies)` 控件、输入框 `+ → Agent 策略规则` 附件源，或斜杠命令 `/policies <策略ID>` 将任意策略实时渲染后挂入当前轮次。
+对于**已经打开的老会话**，输入框工具栏的 `策略 (Policies)` 控件会同时展示当前会话已匹配的自动注入策略与本轮手动挂载数，并可通过该控件、输入框 `+ → Agent 策略规则` 附件源或斜杠命令 `/policies <策略ID>` 将任意策略实时渲染后挂入当前轮次。
 
 ## 配置说明
 

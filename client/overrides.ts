@@ -79,6 +79,19 @@ export function readOverridesFromMetadata(
   return out;
 }
 
+function escapeRegexClient(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchProviderWildcardClient(candidate: string, target: string): boolean {
+  if (!candidate.includes("*")) return false;
+  const regexBody = candidate
+    .split("*")
+    .map((segment) => escapeRegexClient(segment))
+    .join(".*");
+  return new RegExp(`^${regexBody}$`, "i").test(target);
+}
+
 export function matchesProviderClientSide(
   allowedProviders: readonly string[],
   provider: string | null,
@@ -90,9 +103,31 @@ export function matchesProviderClientSide(
   const actualBase = actual.split("/")[0] ?? actual;
   return allowedProviders.some((raw) => {
     const cand = raw.trim().toLowerCase();
+    if (!cand) return false;
+    if (cand.includes("*")) {
+      return (
+        matchProviderWildcardClient(cand, actual) ||
+        (!cand.includes("/") && matchProviderWildcardClient(cand, actualBase))
+      );
+    }
     const candBase = cand.split("/")[0] ?? cand;
     return cand === actual || cand === actualBase || (!cand.includes("/") && candBase === actualBase);
   });
+}
+
+export function isRuleEffectiveForComposer(
+  effectiveRule: PolicyRule,
+  override: SessionPolicyOverride | undefined,
+  currentProvider: string | null,
+  effectiveMasterEnabled: boolean,
+): { autoOn: boolean; effectiveOn: boolean } {
+  const autoOn =
+    effectiveMasterEnabled &&
+    effectiveRule.enabled &&
+    effectiveRule.scope.agentRole !== "subagents-only" &&
+    matchesProviderClientSide(effectiveRule.scope.providers, currentProvider);
+  const effectiveOn = override === "enable" ? true : override === "disable" ? false : autoOn;
+  return { autoOn, effectiveOn };
 }
 
 export function cycleDraftOverride(

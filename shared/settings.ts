@@ -73,16 +73,17 @@ export const policyRuleSchema = z.object({
 export type PolicyRule = z.output<typeof policyRuleSchema>;
 
 export const DEFAULT_DELEGATED_SCENES = [
-  "- Dataphin / ODPS / 大数据 SQL 提交后的异步执行轮询与结果等待",
+  "- Dataphin / ODPS / 大数据 SQL 与补数据提交后的异步执行监控与结果等待",
   "- 远端 GPU / Colab / 模型训练 / 视频渲染或长耗时批处理脚本的进度守候与日志盯梢",
   "- CI / GitHub Actions / 镜像构建与部署流水线的完成等待",
-  "- 任何预计阻塞等待超过 2 分钟、期间以周期性状态查询或日志轮询为主的耗时监控操作",
+  "- 任何预计阻塞等待超过 2–3 分钟、期间以状态查询或日志盯梢为主的外部耗时任务",
 ].join("\n");
 
 export const DEFAULT_MONITOR_CONSTRAINTS = [
   "- 监控子 Agent 仅负责只读状态查询、日志轮询与终态结果汇总，严禁修改主工作区业务源码或执行破坏性 Git 操作。",
   "- 如需先提交异步任务获取 query_id / job_id / pid / log_path，主 Agent 可快速提交拿到标识后立即委派监控（不本地等待），或将提交与轮询一并交给监控子 Agent。",
-  "- 监控子 Agent 必须设置明确的轮询间隔与最大超时上限；正常结束即可通过 notifyOnFinish 队列回报，若主动调用 send_agent_prompt 严禁传入 activeTurnBehavior: \"interrupt\"。",
+  "- **按 ETA 设首轮等待与分档间隔（禁止一刀切 2 分钟高频轮询）**：主 Agent 必须在 `initialPrompt` 中给出预估耗时（ETA）与首轮等待时长；确认任务已正常启动后，**先等待预估耗时的 50%–70%** 再做首次状态检查，后续按总耗时分档轮询：短任务（2–15 分钟）每 2–3 分钟；中等任务（15–60 分钟）每 5–10 分钟；长任务（1–3 小时+，如多日补数据/训练）每 10–15 分钟，仅在临近完成时适当加密。",
+  "- **优先单脚本本地循环等待（减少 LLM 唤醒消耗）**：监控子 Agent 应优先用**单条后台脚本/循环**（在脚本内完成 `sleep` + 只读状态查询，仅在全部终态、出现失败/报错或达到超时上限时退出返回），避免每次 `sleep` 结束都唤醒 LLM 消耗多轮上下文；正常结束即可通过 `notifyOnFinish` 队列回报，若主动调用 `send_agent_prompt` 严禁传入 `activeTurnBehavior: \"interrupt\"`。",
 ].join("\n");
 
 export const DEFAULT_MONITOR_TEMPLATE = `### 耗时等待与外部监控防打断委托策略
@@ -101,7 +102,7 @@ export const DEFAULT_MONITOR_TEMPLATE = `### 耗时等待与外部监控防打�
 #### 3. 触发委托时的强制三步契约
 1. **启动独立 Paseo 监控子 Agent**：调用 Paseo \`create_agent\` 工具（不要使用内置 \`invoke_subagent\` 挂起当前会话），配置如下：
    {{profile:monitor}}
-   在 \`initialPrompt\` 中向监控子 Agent 明确交代：监控目标标识（ID / PID / 日志路径 / URL）、轮询间隔与超时时间、成功或失败终态判定标准，以及最终回报摘要格式。
+   在 \`initialPrompt\` 中向监控子 Agent 明确交代：监控目标标识（ID / PID / 日志路径 / URL）、**预估耗时（ETA）与首轮等待时长**、分档轮询间隔与最大超时上限、成功或失败终态判定标准，以及最终回报摘要格式。
 2. **附加执行约束**：
 {{var:extra_constraints}}
 3. **主会话零挂起并立即结束回合**：委派创建成功后，**严禁**在当前主会话中留挂 \`sleep\` / \`wait\` 或后台轮询命令；请立即向用户简要说明已委派的监控子 Agent 信息并**直接结束当前回合（\`end_turn\`）**，等待子 Agent 完成后通过 Paseo 队列自动回报。`;
@@ -110,11 +111,11 @@ export const DEFAULT_MONITOR_DELEGATION_POLICY: PolicyRule = {
   id: "delegate-long-monitors",
   name: "耗时监控委托（防打断）",
   description:
-    "仅将外部阻塞轮询与长耗时守候委托给独立 Paseo 子 Agent 并立即结束当前回合，完全保留 agy 内置并发子 Agent（探索/审查/编码）。",
+    "仅将外部阻塞轮询与长耗时守候委托给独立 Paseo 子 Agent 并立即结束当前回合，按 ETA 分档低频/单脚本轮询，完全保留 agy 内置并发子 Agent（探索/审查/编码）。",
   enabled: true,
   priority: 100,
   scope: {
-    providers: ["better-paseo-antigravity", "antigravity"],
+    providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
     agentRole: "root-only",
     composerControl: true,
@@ -175,7 +176,7 @@ export const DEFAULT_ROUTINE_CHORES_POLICY: PolicyRule = {
   enabled: true,
   priority: 150,
   scope: {
-    providers: ["better-paseo-antigravity", "antigravity"],
+    providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
     agentRole: "root-only",
     composerControl: true,
@@ -234,7 +235,7 @@ export const DEFAULT_INDEPENDENT_REVIEW_POLICY: PolicyRule = {
   enabled: true,
   priority: 200,
   scope: {
-    providers: ["better-paseo-antigravity", "antigravity"],
+    providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
     agentRole: "root-only",
     composerControl: true,
