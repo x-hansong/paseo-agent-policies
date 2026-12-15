@@ -3,8 +3,8 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { createComposerPoliciesControl } from "./client/composer-control";
 import { agentPoliciesMessages } from "./client/i18n";
 import {
-  AgentPoliciesSettingsScreen,
   AgentPoliciesStudioScreen,
+  createAgentPoliciesSettingsScreen,
 } from "./client/policy-studio";
 import {
   POLICY_ATTACHMENT_SOURCE_ID,
@@ -29,7 +29,7 @@ export default function contribute(client: PluginClientContext) {
       id: "agent-policies-settings",
       title: agentPoliciesMessages.message("pluginTitle"),
       icon: "ShieldCheck",
-      Component: AgentPoliciesSettingsScreen,
+      Component: createAgentPoliciesSettingsScreen((input) => client.openScreen(input)),
     }),
   );
 

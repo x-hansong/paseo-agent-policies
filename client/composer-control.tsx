@@ -121,12 +121,14 @@ export function createComposerPoliciesControl(
       (rule: PolicyRule): PolicyComboItem => {
         const scopeText = summarizeScopeLabel(rule, t("badgeAllProviders"));
         const ov = overrides[rule.id];
-        const { autoOn, effectiveOn } = isRuleEffectiveForComposer(
+        const { autoOn, effectiveOn, autoDelivery, effectiveDelivery } = isRuleEffectiveForComposer(
           rule,
           ov,
           composer.agent.provider,
           settings.enabled,
         );
+
+        const activeGlyph = effectiveDelivery === "on-demand" ? "~ " : "✓ ";
 
         if (isRunningAgent) {
           const isAttached = attachedIds.has(rule.id);
@@ -134,11 +136,13 @@ export function createComposerPoliciesControl(
             id: `policy:${rule.id}`,
             kind: "policy",
             policyId: rule.id,
-            label: `${isAttached ? "+ " : effectiveOn ? "✓ " : "○ "}${rule.name}`,
+            label: `${isAttached ? "+ " : effectiveOn ? activeGlyph : "○ "}${rule.name}`,
             description: isAttached
               ? t("composerAgentAttachedHint")
               : effectiveOn
-                ? t("composerAgentAutoActiveHint", { scope: scopeText })
+                ? effectiveDelivery === "on-demand"
+                  ? t("composerAgentAutoOnDemandHint", { scope: scopeText })
+                  : t("composerAgentAutoActiveHint", { scope: scopeText })
                 : t("composerAgentAttachHint", { scope: scopeText }),
           };
         }
@@ -149,14 +153,16 @@ export function createComposerPoliciesControl(
             : ov === "disable"
               ? t("composerDraftForcedOff")
               : autoOn
-                ? t("composerDraftAutoOn", { scope: scopeText })
+                ? autoDelivery === "on-demand"
+                  ? t("composerDraftAutoOnDemand", { scope: scopeText })
+                  : t("composerDraftAutoOn", { scope: scopeText })
                 : t("composerDraftAutoOff", { scope: scopeText });
 
         return {
           id: `policy:${rule.id}`,
           kind: "policy",
           policyId: rule.id,
-          label: `${effectiveOn ? "✓ " : "○ "}${rule.name}`,
+          label: `${effectiveOn ? activeGlyph : "○ "}${rule.name}`,
           description,
         };
       },

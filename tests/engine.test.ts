@@ -643,17 +643,34 @@ test("provider matching supports better-paseo-antigravity-custom, wildcards, and
   assert.equal(matchesProvider(["better-paseo-*"], "codex/gpt-6.2-sol"), false);
   assert.equal(matchesProviderClientSide(["better-paseo-*"], "codex"), false);
 
-  // Composer effective evaluation mirrors auto-injection and session overrides
+  // Composer effective evaluation mirrors auto-injection, on-demand hook delivery, and session overrides
   assert.deepEqual(
     isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, undefined, "better-paseo-antigravity", true),
-    { autoOn: true, effectiveOn: true },
+    { autoOn: true, effectiveOn: true, autoDelivery: "always", effectiveDelivery: "always" },
   );
   assert.deepEqual(
     isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, "disable", "better-paseo-antigravity", true),
-    { autoOn: true, effectiveOn: false },
+    { autoOn: true, effectiveOn: false, autoDelivery: "always", effectiveDelivery: null },
   );
   assert.deepEqual(
     isRuleEffectiveForComposer(DEFAULT_MONITOR_DELEGATION_POLICY, "enable", "codex", true),
-    { autoOn: false, effectiveOn: true },
+    { autoOn: false, effectiveOn: true, autoDelivery: null, effectiveDelivery: "always" },
   );
+
+  const enabledPstack = { ...DEFAULT_PSTACK_ROUTING_POLICY, enabled: true };
+  assert.deepEqual(
+    isRuleEffectiveForComposer(enabledPstack, undefined, "better-paseo-antigravity", true),
+    { autoOn: true, effectiveOn: true, autoDelivery: "on-demand", effectiveDelivery: "on-demand" },
+  );
+  assert.deepEqual(
+    isRuleEffectiveForComposer({ ...enabledPstack, scope: { ...enabledPstack.scope, providers: ["*"] } }, undefined, "codex", true),
+    { autoOn: false, effectiveOn: false, autoDelivery: null, effectiveDelivery: null },
+  );
+  // Draft cycling for on-demand rule: auto on-demand -> forced startup ("enable") -> muted ("disable") -> auto (null)
+  const step1 = cycleDraftOverride(enabledPstack, undefined, "better-paseo-antigravity", true);
+  assert.equal(step1, "enable");
+  const step2 = cycleDraftOverride(enabledPstack, step1, "better-paseo-antigravity", true);
+  assert.equal(step2, "disable");
+  const step3 = cycleDraftOverride(enabledPstack, step2, "better-paseo-antigravity", true);
+  assert.equal(step3, null);
 });

@@ -32,12 +32,14 @@ export const EN_MESSAGES = {
 
   // Composer combobox items
   composerDraftAutoOn: "Auto ON · {{scope}}",
+  composerDraftAutoOnDemand: "On-Demand Hook (0 startup bytes · tap to force at startup) · {{scope}}",
   composerDraftAutoOff: "Auto OFF · {{scope}}",
   composerDraftForcedOn: "Forced ON for this new session (tap to mute)",
   composerDraftForcedOff: "Muted for this new session (tap to restore auto)",
   composerDraftResetLabel: "Reset session policy overrides",
   composerDraftResetDesc: "Clear manual overrides ({{count}}) and follow host rules",
   composerAgentAutoActiveHint: "Active for session · tap to also attach to this turn · {{scope}}",
+  composerAgentAutoOnDemandHint: "Armed on-demand via Hook · tap to attach immediately to this turn · {{scope}}",
   composerAgentAttachHint: "Not auto-injected · tap to attach to this turn · {{scope}}",
   composerAgentAttachedHint: "Attached to this turn (tap to remove)",
   composerOpenStudioLabel: "Open Agent Policies Studio…",
@@ -45,6 +47,7 @@ export const EN_MESSAGES = {
 
   // Studio sections
   sectionGeneral: "Global Switch, Host Overrides & Language",
+  openFullStudioBtn: "Open Full-Page Policy Studio",
   masterEnabledLabel: "Shared Master Switch (Synced)",
   masterEnabledHint:
     "Default automatic injection state across synced hosts via agent.open.before.",
@@ -61,6 +64,17 @@ export const EN_MESSAGES = {
   languageAuto: "Auto (Follow App)",
   languageEn: "English",
   languageZh: "简体中文",
+  agyHookRowLabel: "Antigravity On-Demand Hook ({{host}})",
+  agyHookStatusInstalled: "Installed (v{{version}}) · {{path}}",
+  agyHookStatusNotInstalled: "Not installed ({{reason}}) · {{path}}",
+  agyHookReasonOptedOut: "auto-install paused on this host",
+  agyHookReasonNoGeminiDir: "~/.gemini/config not detected yet",
+  agyHookReasonPending: "auto-installs on next Antigravity session or manual sync",
+  agyHookInstallBtn: "Install / Repair Hook",
+  agyHookRemoveBtn: "Remove Hook",
+  agyHookInstalledToast: "Installed Antigravity hook on {{host}}",
+  agyHookRemovedToast: "Removed Antigravity hook on {{host}}",
+  agyHookSyncFailedToast: "Failed to update Antigravity hook",
 
   sectionPolicies: "Behavioral Policies ({{count}})",
   sectionPoliciesHint:
@@ -68,10 +82,13 @@ export const EN_MESSAGES = {
   addPresetMonitor: "+ Monitor Delegation",
   addPresetChores: "+ Routine Chores",
   addPresetReview: "+ Independent Review",
+  addPresetPstack: "+ pstack On-Demand",
   addPresetCustom: "+ Custom Policy",
   resetDefaultsBtn: "Reset Shared Defaults",
 
   // Policy card
+  badgeDeliveryAlways: "Startup Prompt",
+  badgeDeliveryOnDemand: "On-Demand Hook",
   badgeRootOnly: "Root only",
   badgeSubagentsOnly: "Subagents only",
   badgeAllRoles: "All sessions",
@@ -110,6 +127,16 @@ export const EN_MESSAGES = {
   roleRootOnly: "Root sessions only (Recommended — prevents child recursion)",
   roleSubagentsOnly: "Child subagents only",
   roleAll: "All sessions (Root + Subagents)",
+  ruleDeliveryModeLabel: "Injection Timing (Shared)",
+  deliveryModeAlwaysOption: "Always — inject into System Prompt at session open",
+  deliveryModeOnDemandOption: "On-Demand — 0 startup bytes, auto-inject once via Antigravity Hook",
+  fieldFilePatterns: "On-Demand File Read Triggers (one glob or path substring per line)",
+  fieldFilePatternsHint:
+    "Fires when Antigravity reads a matching file via read_file / view_file (supports *, ?, /prefix, and !exclude).",
+  fieldPromptPatterns: "On-Demand User Prompt Triggers (one keyword, /command, or /regex/i per line)",
+  fieldPromptPatternsHint:
+    "Fires on turn start when user input matches (case-insensitive substring or /regex/flags). Each rule injects at most once per conversation.",
+  fillPstackTriggersBtn: "Fill pstack / poteto-mode triggers",
   fieldProviders: "Target Providers (Shared)",
   fieldProvidersHint: "Tap chips to toggle, or enter comma-separated provider IDs (`*` = all).",
   fieldWorkspacePatterns: "Shared Workspace Path Filters (optional, one per line)",
@@ -137,6 +164,8 @@ export const EN_MESSAGES = {
   btnSavePolicy: "Save Policy",
   validationIdError: "Policy ID must be unique and use only letters, digits, '-' or '_'.",
   validationRequiredError: "Policy Name, ID, and Template are required.",
+  validationOnDemandTriggersError:
+    "On-Demand Hook mode requires at least one file read trigger or user prompt trigger.",
 
   // Live preview section
   sectionPreview: "Live Injection Preview",
@@ -146,9 +175,15 @@ export const EN_MESSAGES = {
   previewIgnoreLocalLabel: "Ignore Local Overrides (Preview Shared Baseline Only)",
   previewRunBtn: "Refresh Preview",
   previewCopyBtn: "Copy Prompt",
+  previewCopyOnDemandBtn: "Copy On-Demand Bundle",
   previewNoMatch: "No policies matched this context — nothing will be appended to System Prompt.",
   previewMatchedSummary: "{{count}} policy block(s) will be appended to System Prompt:",
+  previewOnDemandSummary:
+    "{{count}} on-demand policy block(s) armed via Antigravity Hook (0 startup bytes; injected once on trigger):",
   reason_matched: "Matched",
+  "reason_matched-on-demand": "Armed (On-Demand Hook)",
+  "reason_empty-triggers": "Skipped (No triggers)",
+  "reason_hook-unsupported-provider": "Skipped (Antigravity Hook only)",
   "reason_forced-on": "Forced ON",
   "reason_master-disabled": "Master switch OFF",
   "reason_policy-disabled": "Disabled",
@@ -186,12 +221,14 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
 
   // Composer combobox items
   composerDraftAutoOn: "自动生效 · {{scope}}",
+  composerDraftAutoOnDemand: "按需 Hook 待命（0 启动字节 · 点击改为启动即强制开启）· {{scope}}",
   composerDraftAutoOff: "默认未命中 · {{scope}}",
   composerDraftForcedOn: "当前新会话已强制开启（点击改为静音）",
   composerDraftForcedOff: "当前新会话已静音跳过（点击恢复自动）",
   composerDraftResetLabel: "重置当前会话策略覆盖",
   composerDraftResetDesc: "清除手动覆盖（{{count}} 项），恢复按本机合并策略自动匹配",
   composerAgentAutoActiveHint: "会话已匹配自动注入 · 点击可额外挂入本轮 · {{scope}}",
+  composerAgentAutoOnDemandHint: "按需 Hook 待命中 · 点击可立即挂入本轮消息 · {{scope}}",
   composerAgentAttachHint: "未自动注入 · 点击将策略挂入本轮消息 · {{scope}}",
   composerAgentAttachedHint: "已挂载到本轮消息（点击移除）",
   composerOpenStudioLabel: "打开 Agent 策略工作台…",
@@ -199,6 +236,7 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
 
   // Studio sections
   sectionGeneral: "全局总开关、本机覆盖与语言",
+  openFullStudioBtn: "打开全屏策略工作台",
   masterEnabledLabel: "共享默认总开关（随 Fleet Sync 同步）",
   masterEnabledHint:
     "跨主机共享的默认自动注入开关（agent.open.before）。",
@@ -215,6 +253,17 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   languageAuto: "自动跟随客户端",
   languageEn: "English",
   languageZh: "简体中文",
+  agyHookRowLabel: "Antigravity 按需注入 Hook（{{host}}）",
+  agyHookStatusInstalled: "已自动安装 (v{{version}}) · {{path}}",
+  agyHookStatusNotInstalled: "未安装（{{reason}}）· {{path}}",
+  agyHookReasonOptedOut: "本机已暂停自动安装",
+  agyHookReasonNoGeminiDir: "尚未检测到 ~/.gemini/config",
+  agyHookReasonPending: "下次打开 Antigravity 会话或点击安装时自动写入",
+  agyHookInstallBtn: "安装 / 修复 Hook",
+  agyHookRemoveBtn: "移除本机 Hook",
+  agyHookInstalledToast: "已在 {{host}} 安装 Antigravity 按需 Hook",
+  agyHookRemovedToast: "已移除 {{host}} 上的 Antigravity Hook",
+  agyHookSyncFailedToast: "更新 Antigravity Hook 失败",
 
   sectionPolicies: "行为策略列表（{{count}}）",
   sectionPoliciesHint:
@@ -222,10 +271,13 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   addPresetMonitor: "+ 耗时监控委托",
   addPresetChores: "+ 杂活与批量分流",
   addPresetReview: "+ 独立审查与诊断",
+  addPresetPstack: "+ pstack 按需路由",
   addPresetCustom: "+ 通用行为策略",
   resetDefaultsBtn: "恢复共享默认",
 
   // Policy card
+  badgeDeliveryAlways: "启动常驻",
+  badgeDeliveryOnDemand: "按需 Hook (0 启动字节)",
   badgeRootOnly: "仅顶层主 Agent",
   badgeSubagentsOnly: "仅子 Agent",
   badgeAllRoles: "全部会话",
@@ -264,6 +316,16 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   roleRootOnly: "仅顶层主 Agent（推荐 — 防止被派出的子 Agent 递归套娃）",
   roleSubagentsOnly: "仅 Paseo 子 Agent",
   roleAll: "全部会话（主 Agent + 子 Agent）",
+  ruleDeliveryModeLabel: "注入时机（共享）",
+  deliveryModeAlwaysOption: "启动常驻 — 会话打开时直接写入 System Prompt",
+  deliveryModeOnDemandOption: "按需 Hook — 平时 0 字节，读技能文件或命中指令时自动注入 1 次",
+  fieldFilePatterns: "按需触发：读取文件路径匹配（每行一条通配符或子串）",
+  fieldFilePatternsHint:
+    "当 Antigravity 通过 read_file / view_file 读取匹配路径时触发（支持 *、?、/前缀 与 !排除）。",
+  fieldPromptPatterns: "按需触发：用户输入指令匹配（每行一条关键词、/命令 或 /正则/i）",
+  fieldPromptPatternsHint:
+    "首轮或新回合输入命中时立即注入（不区分大小写子串或 /正则/flags）；每条策略整场会话最多注入 1 次。",
+  fillPstackTriggersBtn: "一键填入 pstack / poteto-mode 触发规则",
   fieldProviders: "适用 Provider（共享）",
   fieldProvidersHint: "点击标签快速切换，或输入逗号分隔的 Provider ID（`*` 表示全部）。",
   fieldWorkspacePatterns: "共享工作区目录过滤（可选，每行一条）",
@@ -291,6 +353,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   btnSavePolicy: "保存配置",
   validationIdError: "策略 ID 必须唯一，且仅包含字母、数字、'-' 或 '_'。",
   validationRequiredError: "策略名称、ID 和提示词模板均不能为空。",
+  validationOnDemandTriggersError:
+    "「按需 Hook」模式至少需要填写一条文件路径触发规则或用户输入触发规则。",
 
   // Live preview section
   sectionPreview: "实时注入效果预览",
@@ -300,9 +364,15 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   previewIgnoreLocalLabel: "忽略本机覆盖（仅预览跨机共享基线）",
   previewRunBtn: "刷新预览",
   previewCopyBtn: "复制渲染结果",
+  previewCopyOnDemandBtn: "复制按需注入内容",
   previewNoMatch: "当前模拟条件下无匹配策略 — 不会向 System Prompt 追加任何内容。",
   previewMatchedSummary: "当前模拟条件下将向 System Prompt 注入 {{count}} 条策略块：",
+  previewOnDemandSummary:
+    "另有 {{count}} 条按需策略已通过 Antigravity Hook 待命（启动 0 字节，触发时单次注入）：",
   reason_matched: "自动命中",
+  "reason_matched-on-demand": "按需 Hook 待命",
+  "reason_empty-triggers": "未配置触发条件",
+  "reason_hook-unsupported-provider": "仅支持 Antigravity Hook",
   "reason_forced-on": "单会话强制开启",
   "reason_master-disabled": "全局开关已关",
   "reason_policy-disabled": "未启用",

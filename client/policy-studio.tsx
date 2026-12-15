@@ -22,18 +22,24 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type HostProfileSummary,
+  inspectAgyHookRpc,
   inspectEnvironmentRpc,
   previewPoliciesRpc,
   readLocalOverridesRpc,
+  syncAgyHookRpc,
   writeLocalOverridesRpc,
 } from "../shared/contracts";
 import {
   type AgentPoliciesSettings,
+  DEFAULT_PSTACK_FILE_PATTERNS,
+  DEFAULT_PSTACK_PROMPT_PATTERNS,
   EMPTY_LOCAL_HOST_OVERRIDES,
   type LocalHostOverrides,
   type LocalPolicyRuleOverride,
   POLICY_PRESETS,
   type PolicyAgentRole,
+  type PolicyDeliveryMode,
+  type PolicyPresetDefinition,
   type PolicyProfileRef,
   type PolicyRule,
   agentPoliciesSettings,
@@ -66,6 +72,11 @@ function makeUniquePolicyId(baseId: string, existingIds: Set<string>): string {
 function cloneRule(rule: PolicyRule): PolicyRule {
   return {
     ...rule,
+    delivery: {
+      mode: rule.delivery.mode,
+      filePatterns: [...rule.delivery.filePatterns],
+      promptPatterns: [...rule.delivery.promptPatterns],
+    },
     scope: {
       ...rule.scope,
       providers: [...rule.scope.providers],
@@ -127,6 +138,7 @@ interface StudioInnerProps {
   hostLabel: string;
   initialProvider?: string;
   initialCwd?: string;
+  onOpenFullScreen?: () => void;
 }
 
 function PolicyStudioInner({
@@ -136,9 +148,12 @@ function PolicyStudioInner({
   hostLabel,
   initialProvider,
   initialCwd,
+  onOpenFullScreen,
 }: StudioInnerProps) {
   const settingsState = useSettings(agentPoliciesSettings);
   const inspectEnv = useRpc(inspectEnvironmentRpc);
+  const inspectAgyHook = useRpc(inspectAgyHookRpc);
+  const syncAgyHook = useRpc(syncAgyHookRpc);
   const readLocalOverrides = useRpc(readLocalOverridesRpc);
   const writeLocalOverrides = useRpc(writeLocalOverridesRpc);
   const previewPolicies = useRpc(previewPoliciesRpc);
@@ -172,6 +187,11 @@ function PolicyStudioInner({
     queryFn: () => readLocalOverrides({}),
   });
 
+  const agyHookQuery = useQuery({
+    queryKey: ["paseo-agent-policies", "agy-hook", hostId],
+    queryFn: () => inspectAgyHook({}),
+  });
+
   const localOverrides = localQuery.data?.overrides ?? EMPTY_LOCAL_HOST_OVERRIDES;
   const hostDisplayName = localQuery.data?.hostname || hostLabel || "local";
   const localFilePath =
@@ -193,6 +213,25 @@ function PolicyStudioInner({
     },
     onError: () => {
       toast.error(t("saveFailed"));
+    },
+  });
+
+  const syncAgyHookMutation = useMutation({
+    mutationFn: (action: "install" | "remove") => syncAgyHook({ action }),
+    onSuccess: (res, action) => {
+      queryClient.setQueryData(["paseo-agent-policies", "agy-hook", hostId], res);
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "local-overrides", hostId],
+      });
+      toast.show(
+        t(action === "install" ? "agyHookInstalledToast" : "agyHookRemovedToast", {
+          host: hostDisplayName,
+        }),
+        { variant: action === "install" ? "success" : "info" },
+      );
+    },
+    onError: () => {
+      toast.error(t("agyHookSyncFailedToast"));
     },
   });
 
@@ -233,6 +272,8 @@ function PolicyStudioInner({
   const [draft, setDraft] = useState<PolicyRule | null>(null);
   const [providersInputText, setProvidersInputText] = useState("");
   const [workspaceInputText, setWorkspaceInputText] = useState("");
+  const [filePatternsInputText, setFilePatternsInputText] = useState("");
+  const [promptPatternsInputText, setPromptPatternsInputText] = useState("");
   const [priorityInputText, setPriorityInputText] = useState("100");
   const [newProfileSlotKey, setNewProfileSlotKey] = useState("");
   const [newVarKey, setNewVarKey] = useState("");
@@ -249,6 +290,8 @@ function PolicyStudioInner({
       setDraft(copy);
       setProvidersInputText(copy.scope.providers.join(", "));
       setWorkspaceInputText(copy.scope.workspacePatterns.join("\n"));
+      setFilePatternsInputText(copy.delivery.filePatterns.join("\n"));
+      setPromptPatternsInputText(copy.delivery.promptPatterns.join("\n"));
       setPriorityInputText(String(copy.priority));
       setNewProfileSlotKey("");
       setNewVarKey("");
@@ -315,7 +358,9 @@ function PolicyStudioInner({
   const values = settingsState.values;
   const revision = settingsState.revision;
   const effectiveSettings = mergeClientEffectiveSettings(values, localOverrides);
-  const busy = settingsState.saving || saveLocalMutation.isPending;
+  const busy =
+    settingsState.saving || saveLocalMutation.isPending || syncAgyHookMutation.isPending;
+  const agyHookStatus = agyHookQuery.data;
 
   const persistSharedSettings = async (nextValues: AgentPoliciesSettings, silent = false) => {
     const ok = await settingsState.save(nextValues, revision);
@@ -358,8 +403,8 @@ function PolicyStudioInner({
     );
   };
 
-  const handleAddFromPreset = (presetIndex: number) => {
-    const preset = POLICY_PRESETS[presetIndex] ?? POLICY_PRESETS[0];
+  const handleAddFromPreset = (presetId: PolicyPresetDefinition["presetId"]) => {
+    const preset = POLICY_PRESETS.find((p) => p.presetId === presetId) ?? POLICY_PRESETS[0];
     if (!preset) return;
     const existingIds = new Set(values.policies.map((p) => p.id));
     const fresh = cloneRule(preset.defaultRule);
@@ -458,7 +503,24 @@ function PolicyStudioInner({
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const parsedFilePatterns = filePatternsInputText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parsedPromptPatterns = promptPatternsInputText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const parsedPriority = Number.parseInt(priorityInputText.trim(), 10);
+
+    if (
+      draft.delivery.mode === "on-demand" &&
+      parsedFilePatterns.length === 0 &&
+      parsedPromptPatterns.length === 0
+    ) {
+      setEditorError(t("validationOnDemandTriggersError"));
+      return;
+    }
 
     const candidate: PolicyRule = {
       ...draft,
@@ -468,6 +530,11 @@ function PolicyStudioInner({
       priority: Number.isFinite(parsedPriority)
         ? Math.max(-1000, Math.min(10000, parsedPriority))
         : 100,
+      delivery: {
+        mode: draft.delivery.mode,
+        filePatterns: parsedFilePatterns,
+        promptPatterns: parsedPromptPatterns,
+      },
       scope: {
         ...draft.scope,
         providers: parsedProviders.length > 0 ? parsedProviders : ["*"],
@@ -677,7 +744,98 @@ function PolicyStudioInner({
             ]}
             onValueChange={(language) => void persistSharedSettings({ ...values, language }, true)}
           />
-          {hasAnyLocal ? (
+
+          {agyHookStatus ? (
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+                gap: 8,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: layout.compact ? "column" : "row",
+                  justifyContent: "space-between",
+                  alignItems: layout.compact ? "flex-start" : "center",
+                  gap: 8,
+                }}
+              >
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                    {t("agyHookRowLabel", { host: hostDisplayName })}
+                  </Text>
+                  <Text
+                    style={{
+                      color: agyHookStatus.installed
+                        ? colors.statusSuccess
+                        : colors.foregroundMuted,
+                      fontSize: 11,
+                      lineHeight: 16,
+                    }}
+                  >
+                    {agyHookStatus.installed
+                      ? t("agyHookStatusInstalled", {
+                          version: agyHookStatus.version ?? "0.4.0",
+                          path: agyHookStatus.pluginDir,
+                        })
+                      : t("agyHookStatusNotInstalled", {
+                          reason: !agyHookStatus.autoInstallEffective
+                            ? t("agyHookReasonOptedOut")
+                            : !agyHookStatus.geminiConfigExists
+                              ? t("agyHookReasonNoGeminiDir")
+                              : t("agyHookReasonPending"),
+                          path: agyHookStatus.pluginDir,
+                        })}
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy}
+                    onPress={() => syncAgyHookMutation.mutate("install")}
+                    style={{
+                      paddingHorizontal: 11,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                      backgroundColor: colors.surface2,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                      {t("agyHookInstallBtn")}
+                    </Text>
+                  </Pressable>
+
+                  {agyHookStatus.installed ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => syncAgyHookMutation.mutate("remove")}
+                      style={{
+                        paddingHorizontal: 11,
+                        paddingVertical: 6,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
+                        {t("agyHookRemoveBtn")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            </View>
+          ) : null}
+
+          {hasAnyLocal || onOpenFullScreen ? (
             <View
               style={{
                 paddingHorizontal: 16,
@@ -686,32 +844,56 @@ function PolicyStudioInner({
                 borderTopColor: colors.border,
                 flexDirection: "row",
                 justifyContent: "flex-end",
+                flexWrap: "wrap",
+                gap: 8,
               }}
             >
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={() => {
-                  saveLocalMutation.mutate(EMPTY_LOCAL_HOST_OVERRIDES, {
-                    onSuccess: () =>
-                      toast.show(t("clearedLocalToast", { host: hostDisplayName }), {
-                        variant: "info",
-                      }),
-                  });
-                }}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  backgroundColor: colors.surface2,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                }}
-              >
-                <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "500" }}>
-                  {t("clearAllLocalBtn", { host: hostDisplayName })}
-                </Text>
-              </Pressable>
+              {onOpenFullScreen ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={onOpenFullScreen}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface2,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "500" }}>
+                    {t("openFullStudioBtn")}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {hasAnyLocal ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => {
+                    saveLocalMutation.mutate(EMPTY_LOCAL_HOST_OVERRIDES, {
+                      onSuccess: () =>
+                        toast.show(t("clearedLocalToast", { host: hostDisplayName }), {
+                          variant: "info",
+                        }),
+                    });
+                  }}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface2,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                  }}
+                >
+                  <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "500" }}>
+                    {t("clearAllLocalBtn", { host: hostDisplayName })}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
         </SettingsCard>
@@ -729,7 +911,7 @@ function PolicyStudioInner({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => handleAddFromPreset(0)}
+              onPress={() => handleAddFromPreset("monitor-delegation")}
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 7,
@@ -745,7 +927,7 @@ function PolicyStudioInner({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => handleAddFromPreset(1)}
+              onPress={() => handleAddFromPreset("routine-chores")}
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 7,
@@ -763,7 +945,7 @@ function PolicyStudioInner({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => handleAddFromPreset(2)}
+              onPress={() => handleAddFromPreset("independent-review")}
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 7,
@@ -781,7 +963,25 @@ function PolicyStudioInner({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={() => handleAddFromPreset(3)}
+              onPress={() => handleAddFromPreset("pstack-routing")}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: colors.surface2,
+                borderWidth: 1,
+                borderColor: colors.accent,
+              }}
+            >
+              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                {t("addPresetPstack")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => handleAddFromPreset("custom-guardrail")}
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 7,
@@ -885,6 +1085,31 @@ function PolicyStudioInner({
                         }}
                       >
                         {effectiveActive ? t("badgeEffectiveOn") : t("badgeEffectiveOff")}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: rule.delivery.mode === "on-demand" ? 1 : 0,
+                        borderColor: colors.accent,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            rule.delivery.mode === "on-demand"
+                              ? colors.accent
+                              : colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: rule.delivery.mode === "on-demand" ? "600" : "400",
+                        }}
+                      >
+                        {rule.delivery.mode === "on-demand"
+                          ? t("badgeDeliveryOnDemand")
+                          : t("badgeDeliveryAlways")}
                       </Text>
                     </View>
                     {isLocallyOverridden ? (
@@ -1037,6 +1262,31 @@ function PolicyStudioInner({
                       gap: 10,
                     }}
                   >
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: rule.delivery.mode === "on-demand" ? 1 : 0,
+                        borderColor: colors.accent,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            rule.delivery.mode === "on-demand"
+                              ? colors.accent
+                              : colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: rule.delivery.mode === "on-demand" ? "600" : "400",
+                        }}
+                      >
+                        {rule.delivery.mode === "on-demand"
+                          ? t("badgeDeliveryOnDemand")
+                          : t("badgeDeliveryAlways")}
+                      </Text>
+                    </View>
                     {isLocallyOverridden ? (
                       <Pressable
                         accessibilityRole="button"
@@ -1267,6 +1517,67 @@ function PolicyStudioInner({
                 </Text>
               </View>
             ) : null}
+
+            {previewQuery.data?.onDemandPrompt ? (
+              <View style={{ gap: 8, paddingTop: 4 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "500" }}>
+                    {t("previewOnDemandSummary", {
+                      count: previewQuery.data.onDemandCount,
+                    })}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      void copyText(previewQuery.data?.onDemandPrompt ?? "")
+                        .then(() => toast.show(t("copiedToast"), { variant: "success" }))
+                        .catch(() => toast.error(t("copyFailedToast")));
+                    }}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: 6,
+                      backgroundColor: colors.surface2,
+                      borderWidth: 1,
+                      borderColor: colors.accent,
+                    }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
+                      {t("previewCopyOnDemandBtn")}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <View
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: colors.accent,
+                  }}
+                >
+                  <Text
+                    selectable
+                    style={{
+                      color: colors.foreground,
+                      fontSize: 12,
+                      lineHeight: 18,
+                    }}
+                  >
+                    {previewQuery.data.onDemandPrompt}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
           </View>
         </SettingsCard>
       </SettingsSection>
@@ -1429,7 +1740,134 @@ function PolicyStudioInner({
                     })
                   }
                 />
+                <SettingsSelect
+                  label={t("ruleDeliveryModeLabel")}
+                  value={draft.delivery.mode}
+                  options={[
+                    { label: t("deliveryModeAlwaysOption"), value: "always" },
+                    { label: t("deliveryModeOnDemandOption"), value: "on-demand" },
+                  ]}
+                  onValueChange={(rawMode) => {
+                    const mode = rawMode as PolicyDeliveryMode;
+                    setDraft({
+                      ...draft,
+                      delivery: { ...draft.delivery, mode },
+                    });
+                    if (
+                      mode === "on-demand" &&
+                      !filePatternsInputText.trim() &&
+                      !promptPatternsInputText.trim()
+                    ) {
+                      setFilePatternsInputText(DEFAULT_PSTACK_FILE_PATTERNS.join("\n"));
+                      setPromptPatternsInputText(DEFAULT_PSTACK_PROMPT_PATTERNS.join("\n"));
+                    }
+                  }}
+                />
               </SettingsCard>
+
+              {draft.delivery.mode === "on-demand" ? (
+                <View
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: colors.accent,
+                    gap: 10,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "700" }}>
+                      {t("badgeDeliveryOnDemand")}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setFilePatternsInputText(DEFAULT_PSTACK_FILE_PATTERNS.join("\n"));
+                        setPromptPatternsInputText(DEFAULT_PSTACK_PROMPT_PATTERNS.join("\n"));
+                      }}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "500" }}>
+                        {t("fillPstackTriggersBtn")}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                      {t("fieldFilePatterns")}
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                      {t("fieldFilePatternsHint")}
+                    </Text>
+                    <TextInput
+                      value={filePatternsInputText}
+                      onChangeText={setFilePatternsInputText}
+                      multiline
+                      autoCapitalize="none"
+                      placeholder={DEFAULT_PSTACK_FILE_PATTERNS.join("\n")}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        minHeight: 72,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface0,
+                        color: colors.foreground,
+                        fontSize: 12,
+                        textAlignVertical: "top",
+                      }}
+                    />
+                  </View>
+
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                      {t("fieldPromptPatterns")}
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                      {t("fieldPromptPatternsHint")}
+                    </Text>
+                    <TextInput
+                      value={promptPatternsInputText}
+                      onChangeText={setPromptPatternsInputText}
+                      multiline
+                      autoCapitalize="none"
+                      placeholder={DEFAULT_PSTACK_PROMPT_PATTERNS.join("\n")}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        minHeight: 64,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface0,
+                        color: colors.foreground,
+                        fontSize: 12,
+                        textAlignVertical: "top",
+                      }}
+                    />
+                  </View>
+                </View>
+              ) : null}
 
               {/* Providers */}
               <View style={{ gap: 6 }}>
@@ -1911,16 +2349,25 @@ function PolicyStudioInner({
   );
 }
 
-export function AgentPoliciesSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
-  return (
-    <PolicyStudioInner
-      theme={theme}
-      layout={layout}
-      hostId={host.id}
-      hostLabel={host.label}
-    />
-  );
+export function createAgentPoliciesSettingsScreen(
+  openScreen?: (input: { screenId: string }) => void,
+) {
+  return function AgentPoliciesSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
+    return (
+      <PolicyStudioInner
+        theme={theme}
+        layout={layout}
+        hostId={host.id}
+        hostLabel={host.label}
+        onOpenFullScreen={
+          openScreen ? () => openScreen({ screenId: "policies" }) : undefined
+        }
+      />
+    );
+  };
 }
+
+export const AgentPoliciesSettingsScreen = createAgentPoliciesSettingsScreen();
 
 export function AgentPoliciesStudioScreen({ theme, layout, host, params }: PluginScreenProps) {
   return (

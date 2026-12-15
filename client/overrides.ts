@@ -115,19 +115,50 @@ export function matchesProviderClientSide(
   });
 }
 
+export function isAntigravityProviderClientSide(provider: string | null): boolean {
+  if (!provider) return false;
+  return (provider.trim().toLowerCase().split("/")[0] ?? "").includes("antigravity");
+}
+
+function computeAutoDelivery(
+  effectiveRule: PolicyRule,
+  currentProvider: string | null,
+  effectiveMasterEnabled: boolean,
+): "always" | "on-demand" | null {
+  const scopeMatches =
+    effectiveMasterEnabled &&
+    effectiveRule.enabled &&
+    effectiveRule.scope.agentRole !== "subagents-only" &&
+    matchesProviderClientSide(effectiveRule.scope.providers, currentProvider);
+  if (!scopeMatches) return null;
+
+  if (effectiveRule.delivery.mode === "on-demand") {
+    const hasTriggers =
+      effectiveRule.delivery.filePatterns.length > 0 ||
+      effectiveRule.delivery.promptPatterns.length > 0;
+    return isAntigravityProviderClientSide(currentProvider) && hasTriggers ? "on-demand" : null;
+  }
+
+  return "always";
+}
+
 export function isRuleEffectiveForComposer(
   effectiveRule: PolicyRule,
   override: SessionPolicyOverride | undefined,
   currentProvider: string | null,
   effectiveMasterEnabled: boolean,
-): { autoOn: boolean; effectiveOn: boolean } {
-  const autoOn =
-    effectiveMasterEnabled &&
-    effectiveRule.enabled &&
-    effectiveRule.scope.agentRole !== "subagents-only" &&
-    matchesProviderClientSide(effectiveRule.scope.providers, currentProvider);
-  const effectiveOn = override === "enable" ? true : override === "disable" ? false : autoOn;
-  return { autoOn, effectiveOn };
+): {
+  autoOn: boolean;
+  effectiveOn: boolean;
+  autoDelivery?: "always" | "on-demand" | null;
+  effectiveDelivery?: "always" | "on-demand" | null;
+} {
+  const autoDelivery = computeAutoDelivery(effectiveRule, currentProvider, effectiveMasterEnabled);
+  const autoOn = autoDelivery !== null;
+  const effectiveDelivery =
+    override === "enable" ? "always" : override === "disable" ? null : autoDelivery;
+  const effectiveOn = effectiveDelivery !== null;
+  return { autoOn, effectiveOn, autoDelivery, effectiveDelivery };
 }
 
 export function cycleDraftOverride(
@@ -136,11 +167,14 @@ export function cycleDraftOverride(
   currentProvider: string | null,
   effectiveMasterEnabled: boolean,
 ): SessionPolicyOverride | null {
-  const autoMatches =
-    effectiveMasterEnabled &&
-    effectiveRule.enabled &&
-    effectiveRule.scope.agentRole !== "subagents-only" &&
-    matchesProviderClientSide(effectiveRule.scope.providers, currentProvider);
+  const autoDelivery = computeAutoDelivery(effectiveRule, currentProvider, effectiveMasterEnabled);
+  const autoMatches = autoDelivery !== null;
+
+  if (autoDelivery === "on-demand") {
+    if (!currentOverride) return "enable";
+    if (currentOverride === "enable") return "disable";
+    return null;
+  }
 
   if (!currentOverride) {
     return autoMatches ? "disable" : "enable";
