@@ -1,0 +1,273 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { AGY_SESSION_BUNDLE_ENV_VAR, type AgyHookStatus } from "../shared/contracts.ts";
+import type { OnDemandCompiledRule } from "./engine.ts";
+
+export const AGY_HOOK_PLUGIN_VERSION = "0.4.0";
+const pluginName = "paseo-agent-policies";
+
+export interface AgyHookOptions {
+  geminiConfigDir?: string;
+  cacheBaseDir?: string;
+  nodeExecPath?: string;
+}
+
+function paths(options: AgyHookOptions) {
+  const config = options.geminiConfigDir ?? path.join(os.homedir(), ".gemini", "config");
+  const xdg = process.env.XDG_CACHE_HOME?.trim();
+  const cache = options.cacheBaseDir ?? path.join(xdg ? path.resolve(xdg) : path.join(os.homedir(), ".cache"), pluginName);
+  return {
+    config,
+    pluginDir: path.join(config, "plugins", pluginName),
+    sessions: path.join(cache, "sessions"),
+  };
+}
+
+function hookCommand(execPath: string) {
+  const binary = path.basename(execPath).toLowerCase();
+  const fallback = "node ./hook.mjs";
+  if (process.platform === "win32") {
+    return binary === "node.exe" ? `"${execPath}" ./hook.mjs` : fallback;
+  }
+  const escaped = execPath.replace(/["\\$`]/g, "\\$&");
+  const preferred = binary === "node" ? `"${escaped}" ./hook.mjs || ` : "";
+  return `${preferred}${fallback} || printf '%s\\n' '{}'`;
+}
+
+// Standalone ESM: the companion runs outside Paseo and only consumes rendered blocks.
+const hookSource = String.raw`import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+
+function normalize(value) {
+  const p = value.trim().replaceAll("\\", "/");
+  if (p === "~" || p.startsWith("~/")) {
+    return (os.homedir().replaceAll("\\", "/") + p.slice(1)).replace(/\/{2,}/g, "/");
+  }
+  return p.replace(/\/+$/, "") || "/";
+}
+
+function matchesFile(patterns, target) {
+  if (!patterns.length || !target) return false;
+  const file = normalize(target).toLowerCase();
+  let included = false;
+  let hasPositive = false;
+  for (const raw of patterns) {
+    const exclude = raw.startsWith("!") && raw.length > 1;
+    if (!exclude) hasPositive = true;
+    const p = normalize(exclude ? raw.slice(1) : raw).toLowerCase();
+    let match;
+    if (p.includes("*") || p.includes("?")) {
+      const body = Array.from(p, c => c === "*" ? ".*" : c === "?" ? "." :
+        c.replace(/[.+^$()|{}[\]\\]/g, "\\$&")).join("");
+      const anchored = p.startsWith("/") || p.startsWith("*");
+      match = new RegExp(anchored ? "^" + body + "$" : "(?:^|/)" + body + "(?:$|/)", "i").test(file);
+    } else {
+      match = p.startsWith("/") ? file === p || file.startsWith(p + "/") : file.includes(p);
+    }
+    if (match && exclude) return false;
+    if (match) included = true;
+  }
+  return !hasPositive || included;
+}
+
+function matchesPrompt(pattern, input) {
+  const literal = /^\/(.+)\/([a-z]*)$/i.exec(pattern);
+  if (!literal) return input.toLowerCase().includes(pattern.toLowerCase());
+  try { return new RegExp(literal[1], literal[2]).test(input); }
+  catch { return false; }
+}
+
+function read(file) {
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function run(sessionFile, payload) {
+  const { conversationId, artifactDirectoryPath, hookEventName, toolCall, lastUserInput } = payload;
+  if (!conversationId || !fs.existsSync(sessionFile)) return {};
+  const claim = sessionFile + ".root.json";
+  let rootConversationId = conversationId;
+  try {
+    fs.writeFileSync(claim, JSON.stringify({ rootConversationId }), { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    rootConversationId = read(claim).rootConversationId;
+  }
+  const child = Boolean(rootConversationId && rootConversationId !== conversationId);
+  if (hookEventName !== "PostToolUse" && hookEventName !== "PreInvocation") return {};
+  const stateFile = artifactDirectoryPath
+    ? path.join(artifactDirectoryPath, "scratch", ".paseo-agent-policies-state.json")
+    : path.join(path.dirname(sessionFile), "conv-state",
+        createHash("sha256").update(conversationId).digest("hex").slice(0, 24) + ".json");
+  const state = fs.existsSync(stateFile) ? read(stateFile) : null;
+  const current = state?.conversationId === conversationId ? state : null;
+  const injected = new Set(current?.injectedIds);
+  const pending = new Set(current?.pendingIds);
+  function save() {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+    const temp = stateFile + "." + randomUUID() + ".tmp";
+    const data = { conversationId, injectedIds: [...injected], pendingIds: [...pending] };
+    fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, stateFile);
+  }
+  const eligible = read(sessionFile).rules.filter(rule => !injected.has(rule.id) &&
+    (rule.agentRole === "all" || rule.agentRole === (child ? "subagents-only" : "root-only")));
+  if (hookEventName === "PostToolUse") {
+    const args = toolCall?.args;
+    const target = ["Path", "AbsolutePath", "File", "file_path", "path", "TargetFile"]
+      .map(key => args?.[key]).find(value => typeof value === "string" && value.trim());
+    const before = pending.size;
+    for (const rule of eligible) {
+      if (matchesFile(rule.filePatterns, target)) pending.add(rule.id);
+    }
+    if (pending.size !== before) save();
+    return {};
+  }
+  const checkPrompt = (payload.invocationNum ?? 0) === 0 &&
+    typeof lastUserInput === "string" && lastUserInput.trim().length > 0;
+  const blocks = [];
+  for (const rule of eligible) {
+    if (injected.has(rule.id)) continue;
+    if (pending.has(rule.id) || (checkPrompt && rule.promptPatterns.some(p => matchesPrompt(p, lastUserInput)))) {
+      injected.add(rule.id);
+      blocks.push(rule.renderedBlock);
+    }
+  }
+  if (blocks.length || pending.size) {
+    pending.clear();
+    save();
+  }
+  if (!blocks.length) return {};
+  const systemMessage = '<paseo-agent-policies count="' + blocks.length + '" delivery="on-demand">\n' +
+    blocks.join("\n\n") + "\n</paseo-agent-policies>";
+  return { injectSteps: [{ systemMessage: { systemMessage } }] };
+}
+
+try {
+  const sessionFile = process.env.${AGY_SESSION_BUNDLE_ENV_VAR};
+  let input = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    if (sessionFile) input += chunk;
+  }
+  const result = sessionFile ? run(sessionFile, JSON.parse(input)) : {};
+  process.stdout.write(JSON.stringify(result) + "\n");
+} catch {
+  process.stdout.write("{}\n");
+}
+`;
+
+function pluginFiles(options: AgyHookOptions) {
+  const manifest = {
+    name: pluginName,
+    version: AGY_HOOK_PLUGIN_VERSION,
+    description: "Managed by Paseo Agent Policies for on-demand lifecycle hook injection.",
+  };
+  const command = { type: "command", command: hookCommand(options.nodeExecPath ?? process.execPath), timeout: 5 };
+  const hooks = {
+    "paseo-agent-policies-on-demand": {
+      SessionStart: [command],
+      PostToolUse: [{ matcher: "read_file|view_file|view_file_outline|view_code_item", hooks: [command] }],
+      PreInvocation: [command],
+    },
+  };
+  return {
+    "hook.mjs": hookSource,
+    "hooks.json": JSON.stringify(hooks, null, 2) + "\n",
+    "plugin.json": JSON.stringify(manifest, null, 2) + "\n",
+  };
+}
+
+async function atomicWrite(file: string, content: string) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, content, { flag: "wx", mode: 0o600 });
+    await rename(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export async function inspectAgyHookStatus(options: AgyHookOptions = {}, autoInstallEffective = true): Promise<AgyHookStatus> {
+  const { config, pluginDir } = paths(options);
+  const geminiConfigExists = await stat(config).then(s => s.isDirectory(), () => false);
+  const [manifestText, hooks, script] = await Promise.all(
+    ["plugin.json", "hooks.json", "hook.mjs"].map(name =>
+      readFile(path.join(pluginDir, name), "utf8").catch(() => null)),
+  );
+  let version: string | null = null;
+  try {
+    const manifest = JSON.parse(manifestText ?? "{}");
+    if (typeof manifest.version === "string") version = manifest.version;
+  } catch { /* Partial installs are repaired by ensureAgyHookInstalled. */ }
+  return {
+    installed: Boolean(version && hooks && script),
+    autoInstallEffective,
+    geminiConfigExists,
+    pluginDir,
+    version,
+  };
+}
+
+export async function ensureAgyHookInstalled(options: AgyHookOptions = {}) {
+  const { pluginDir } = paths(options);
+  await mkdir(pluginDir, { recursive: true });
+  for (const [name, content] of Object.entries(pluginFiles(options))) {
+    const file = path.join(pluginDir, name);
+    if (await readFile(file, "utf8").catch(() => null) !== content) await atomicWrite(file, content);
+  }
+  return pluginDir;
+}
+
+export async function removeAgyHookInstalled(options: AgyHookOptions = {}) {
+  await rm(paths(options).pluginDir, { recursive: true, force: true });
+}
+
+function bundlePath(agentId: string, options: AgyHookOptions) {
+  const key = createHash("sha256").update(agentId).digest("hex");
+  return path.join(paths(options).sessions, `${key}.json`);
+}
+
+export async function writeSessionOnDemandBundle(
+  agentId: string,
+  rules: readonly OnDemandCompiledRule[],
+  options: AgyHookOptions & { resetRootClaim?: boolean } = {},
+) {
+  const file = bundlePath(agentId, options);
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (options.resetRootClaim) await rm(`${file}.root.json`, { force: true });
+  await atomicWrite(file, JSON.stringify({ version: 1, agentId, updatedAt: Date.now(), rules }));
+  return file;
+}
+
+export async function removeSessionOnDemandBundle(agentId: string, options: AgyHookOptions & { keepRootClaim?: boolean } = {}) {
+  const file = bundlePath(agentId, options);
+  await rm(file, { force: true });
+  if (!options.keepRootClaim) await rm(`${file}.root.json`, { force: true });
+}
+
+export async function pruneStaleSessionBundles(maxAgeMs = 14 * 86400000, options: AgyHookOptions = {}) {
+  const { sessions } = paths(options);
+  const cutoff = Date.now() - maxAgeMs;
+  for (const dir of [sessions, path.join(sessions, "conv-state")]) {
+    for (const name of await readdir(dir).catch(() => [])) {
+      if (!/^[a-f0-9]+\.json(?:\.root\.json)?$/.test(name)) continue;
+      const file = path.join(dir, name);
+      const info = await stat(file).catch(() => null);
+      if (!info?.isFile() || info.mtimeMs >= cutoff) continue;
+      if (name.endsWith(".root.json")) {
+        // Claims can outlive temporarily disabled bundles. Never expire a live bundle's claim.
+        const bundle = file.slice(0, -".root.json".length);
+        if (await stat(bundle).catch(() => null)) continue;
+        await rm(file, { force: true });
+      } else {
+        await rm(file, { force: true });
+        if (dir === sessions) await rm(`${file}.root.json`, { force: true });
+      }
+    }
+  }
+}

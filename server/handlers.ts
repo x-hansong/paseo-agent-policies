@@ -5,7 +5,10 @@ import type {
   PluginSessionOpenRequest,
   PluginSettings,
 } from "@getpaseo/plugin/server";
+import { AGY_SESSION_BUNDLE_ENV_VAR } from "../shared/contracts.ts";
 import type {
+  inspectAgyHookRpc,
+  syncAgyHookRpc,
   inspectEnvironmentRpc,
   previewPoliciesRpc,
   readLocalOverridesRpc,
@@ -20,12 +23,21 @@ import {
 } from "../shared/settings.ts";
 import {
   type HostAgentProfile,
+  type PolicyEvaluationContext,
   evaluatePolicies,
   formatPolicyAttachmentItem,
   isDelegatedSubagent,
   mergeSettingsWithLocalOverrides,
   parseSessionOverrides,
 } from "./engine.ts";
+import {
+  type AgyHookOptions,
+  ensureAgyHookInstalled,
+  inspectAgyHookStatus,
+  removeAgyHookInstalled,
+  removeSessionOnDemandBundle,
+  writeSessionOnDemandBundle,
+} from "./agy-hook.ts";
 import { readLocalHostOverrides, writeLocalHostOverrides } from "./local-overrides.ts";
 
 export type PoliciesSettingsHandle = PluginSettings<typeof agentPoliciesSettingsSchema>;
@@ -86,42 +98,113 @@ export async function fetchHostProfiles(
   }
 }
 
+export class ActiveSessions {
+  contexts = new Map<string, PolicyEvaluationContext>();
+  profiles: HostAgentProfile[] = [];
+
+  remember(session: PolicyEvaluationContext, profiles: HostAgentProfile[]) {
+    this.profiles = profiles;
+    this.contexts.delete(session.agentId);
+    this.contexts.set(session.agentId, session);
+    if (this.contexts.size > 256) {
+      const oldest = this.contexts.keys().next();
+      if (!oldest.done) this.contexts.delete(oldest.value);
+    }
+  }
+}
+
+export async function refreshActiveSessionBundles(
+  sessions: ActiveSessions,
+  settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
+) {
+  if (!sessions.contexts.size) return;
+  const effective = await readEffectiveSettings(settingsHandle, localOverridesPath);
+  await Promise.all(Array.from(sessions.contexts.values(), async session => {
+    const { onDemandRules } = evaluatePolicies(effective, session, sessions.profiles);
+    if (onDemandRules.length) {
+      await writeSessionOnDemandBundle(session.agentId, onDemandRules, hookOptions);
+    } else {
+      // A later edit can re-enable the bundle while native children are still running.
+      await removeSessionOnDemandBundle(session.agentId, { ...hookOptions, keepRootClaim: true });
+    }
+  }));
+}
+
 export async function handleAgentOpenBefore(
   request: PluginSessionOpenRequest,
   context: PluginHookContext,
   settingsHandle: PoliciesSettingsHandle,
   localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
+  sessions?: ActiveSessions,
 ): Promise<PluginSessionOpenRequest | undefined> {
   if (request.purpose === "history" || request.background) {
     return undefined;
   }
 
-  const [effectiveSettings, profiles] = await Promise.all([
-    readEffectiveSettings(settingsHandle, localOverridesPath),
+  const [shared, localSnap, profiles] = await Promise.all([
+    readPoliciesSettings(settingsHandle),
+    readLocalHostOverrides(localOverridesPath),
     fetchHostProfiles(context.paseo),
   ]);
-
-  const evaluation = evaluatePolicies(
-    effectiveSettings,
-    {
-      agentId: request.agentId,
-      workspaceId: request.workspaceId ?? null,
-      provider: request.provider,
-      cwd: request.cwd,
-      isSubagent: isDelegatedSubagent(request.labels),
-      overrides: parseSessionOverrides(request.metadata as Readonly<Record<string, unknown>>),
-    },
-    profiles,
-  );
-
-  if (!evaluation.injectedPrompt) {
-    return undefined;
+  const session = {
+    agentId: request.agentId,
+    workspaceId: request.workspaceId ?? null,
+    provider: request.provider,
+    cwd: request.cwd,
+    isSubagent: isDelegatedSubagent(request.labels),
+    overrides: parseSessionOverrides(request.metadata as Readonly<Record<string, unknown>>),
+  };
+  const effective = mergeSettingsWithLocalOverrides(shared, localSnap.overrides);
+  const { injectedPrompt, onDemandRules } = evaluatePolicies(effective, session, profiles);
+  let bundlePath: string | undefined;
+  if (onDemandRules.length) {
+    if (localSnap.overrides.agyHookAutoInstall !== false) {
+      await ensureAgyHookInstalled(hookOptions);
+    }
+    bundlePath = await writeSessionOnDemandBundle(request.agentId, onDemandRules, {
+      ...hookOptions,
+      resetRootClaim: request.reason === "create",
+    });
+  } else {
+    await removeSessionOnDemandBundle(request.agentId, hookOptions).catch(() => {});
   }
-
+  sessions?.remember(session, profiles);
+  if (!injectedPrompt && !bundlePath) return undefined;
   return {
     ...request,
-    appendSystemPrompt: [...(request.appendSystemPrompt ?? []), evaluation.injectedPrompt],
+    ...(injectedPrompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), injectedPrompt] } : {}),
+    ...(bundlePath ? { env: { ...request.env, [AGY_SESSION_BUNDLE_ENV_VAR]: bundlePath } } : {}),
   };
+}
+
+export async function handleInspectAgyHook(
+  _input: RpcInput<typeof inspectAgyHookRpc>,
+  localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
+): Promise<RpcOutput<typeof inspectAgyHookRpc>> {
+  const { overrides } = await readLocalHostOverrides(localOverridesPath);
+  return inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
+}
+
+export async function handleSyncAgyHook(
+  input: RpcInput<typeof syncAgyHookRpc>,
+  localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
+): Promise<RpcOutput<typeof syncAgyHookRpc>> {
+  const { overrides } = await readLocalHostOverrides(localOverridesPath);
+  if (input.action === "install") {
+    await ensureAgyHookInstalled(hookOptions);
+    if (overrides.agyHookAutoInstall === false) {
+      await writeLocalHostOverrides({ ...overrides, agyHookAutoInstall: undefined }, localOverridesPath);
+    }
+  } else {
+    await writeLocalHostOverrides({ ...overrides, agyHookAutoInstall: false }, localOverridesPath);
+    await removeAgyHookInstalled(hookOptions);
+  }
+  return handleInspectAgyHook({}, localOverridesPath, hookOptions);
 }
 
 export async function handleInspectEnvironment(
@@ -187,8 +270,22 @@ export async function handleReadLocalOverrides(
 export async function handleWriteLocalOverrides(
   input: RpcInput<typeof writeLocalOverridesRpc>,
   localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
+  sessions?: ActiveSessions,
+  settingsHandle?: PoliciesSettingsHandle,
 ): Promise<RpcOutput<typeof writeLocalOverridesRpc>> {
-  return writeLocalHostOverrides(input.overrides, localOverridesPath);
+  // Older clients replace the whole document when changing the master switch.
+  // Only an explicit install should undo a manual removal.
+  const overrides = { ...input.overrides };
+  if (overrides.agyHookAutoInstall === undefined) {
+    const current = await readLocalHostOverrides(localOverridesPath);
+    overrides.agyHookAutoInstall = current.overrides.agyHookAutoInstall;
+  }
+  const saved = await writeLocalHostOverrides(overrides, localOverridesPath);
+  if (sessions && settingsHandle) {
+    await refreshActiveSessionBundles(sessions, settingsHandle, localOverridesPath, hookOptions);
+  }
+  return saved;
 }
 
 export async function handlePreviewPolicies(
@@ -207,7 +304,7 @@ export async function handlePreviewPolicies(
     ? sharedSettings
     : mergeSettingsWithLocalOverrides(sharedSettings, localSnap.overrides);
 
-  return evaluatePolicies(
+  const { onDemandRules: _compiled, ...preview } = evaluatePolicies(
     effective,
     {
       agentId: input.agentId,
@@ -219,6 +316,7 @@ export async function handlePreviewPolicies(
     },
     profiles,
   );
+  return preview;
 }
 
 export async function handleSearchPolicyAttachments(

@@ -13,6 +13,7 @@ import {
   DEFAULT_INDEPENDENT_REVIEW_POLICY,
   DEFAULT_MONITOR_DELEGATION_POLICY,
   DEFAULT_ROUTINE_CHORES_POLICY,
+  DEFAULT_PSTACK_ROUTING_POLICY,
   POLICY_PRESETS,
   agentPoliciesSettingsSchema,
 } from "../shared/settings.ts";
@@ -21,6 +22,7 @@ import {
   evaluatePolicies,
   formatPolicyAttachmentItem,
   isDelegatedSubagent,
+  isAntigravityProvider,
   matchesProvider,
   matchesWorkspacePatterns,
   mergeSettingsWithLocalOverrides,
@@ -239,7 +241,9 @@ test("mid-session attachment item validates against Paseo PluginAttachmentItemSc
   assert.match(parsed.text, /<paseo-policy-directive id="delegate-long-monitors"/);
 });
 
-test("handleAgentOpenBefore skips history/background opens and appends prompt for interactive root sessions", async () => {
+test("handleAgentOpenBefore skips history/background opens and appends prompt for interactive root sessions", async t => {
+  const cacheBaseDir = await mkdtemp(path.join(os.tmpdir(), "paseo-open-"));
+  t.after(() => rm(cacheBaseDir, { recursive: true, force: true }));
   const mockSettings = {
     async read() {
       return {
@@ -302,6 +306,7 @@ test("handleAgentOpenBefore skips history/background opens and appends prompt fo
     mockContext,
     mockSettings,
     "/nonexistent/test-local-overrides.json",
+    { cacheBaseDir },
   );
   assert.ok(interactiveRes);
   assert.equal(interactiveRes.appendSystemPrompt?.length, 2);
@@ -577,7 +582,8 @@ test("profile pre-expansion includes normalized notes when present and omits whe
   );
 
   // Verify preset slots match declarations
-  assert.equal(POLICY_PRESETS.length, 4);
+  assert.equal(POLICY_PRESETS.length, 5);
+  assert.equal(POLICY_PRESETS[4]?.defaultRule, DEFAULT_PSTACK_ROUTING_POLICY);
   const choreSlots = extractTemplateSlots(DEFAULT_ROUTINE_CHORES_POLICY.template);
   assert.deepEqual(choreSlots.profileSlots, ["chore"]);
   assert.deepEqual(choreSlots.varKeys, ["chore_scenes", "chore_constraints"]);
@@ -585,6 +591,39 @@ test("profile pre-expansion includes normalized notes when present and omits whe
   const reviewSlots = extractTemplateSlots(DEFAULT_INDEPENDENT_REVIEW_POLICY.template);
   assert.deepEqual(reviewSlots.profileSlots, ["reviewer"]);
   assert.deepEqual(reviewSlots.varKeys, ["review_triggers", "review_constraints"]);
+});
+
+test("delivery defaults to startup; on-demand eligibility follows scope and Composer overrides", () => {
+  assert.equal(isAntigravityProvider(" Better-Paseo-ANTIGRAVITY-custom/model "), true);
+  assert.equal(isAntigravityProvider("codex/antigravity"), false);
+  const settings = agentPoliciesSettingsSchema.parse({ policies: [
+    { id: "legacy", name: "Old", template: "startup" },
+    { ...DEFAULT_PSTACK_ROUTING_POLICY, enabled: true, scope: {} },
+    { id: "empty", name: "Empty", delivery: { mode: "on-demand" }, template: "unused" },
+  ] });
+  const context = { agentId: "a", workspaceId: null, provider: "antigravity", cwd: "/", isSubagent: false };
+  const result = evaluatePolicies(settings, context, []);
+  assert.equal(result.matchedCount, 1);
+  assert.equal(result.onDemandCount, 1);
+  assert.match(result.injectedPrompt!, /startup/);
+  assert.doesNotMatch(result.injectedPrompt!, /pstack/);
+  assert.match(result.onDemandPrompt!, /pstack-paseo-routing/);
+  assert.deepEqual(result.items.map(item => [item.reason, item.effectiveDelivery]), [
+    ["matched", "always"], ["empty-triggers", null], ["matched-on-demand", "on-demand"],
+  ]);
+  const unsupported = evaluatePolicies(settings, { ...context, provider: "codex" }, []);
+  assert.equal(unsupported.onDemandPrompt, null);
+  assert.equal(unsupported.items[2]?.reason, "hook-unsupported-provider");
+  assert.equal(unsupported.items[2]?.renderedBody, null);
+  assert.deepEqual(unsupported.items[2]?.resolvedProfiles, {});
+  const forced = evaluatePolicies({ ...settings, enabled: false }, {
+    ...context, provider: "codex", overrides: { legacy: "disable", "pstack-paseo-routing": "enable" },
+  }, []);
+  assert.deepEqual(forced.items.map(item => [item.reason, item.effectiveDelivery]), [
+    ["forced-off", null], ["master-disabled", null], ["forced-on", "always"],
+  ]);
+  assert.equal(forced.onDemandCount, 0);
+  assert.match(forced.injectedPrompt!, /pstack-paseo-routing/);
 });
 
 test("provider matching supports better-paseo-antigravity-custom, wildcards, and composer active-session parity", () => {

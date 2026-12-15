@@ -6,6 +6,29 @@ import {
 import { z } from "zod";
 import { localHostOverridesSchema } from "./settings.ts";
 
+export const AGY_SESSION_BUNDLE_ENV_VAR = "PASEO_AGENT_POLICIES_SESSION_FILE";
+
+export const agyHookStatusSchema = z.object({
+  installed: z.boolean(),
+  autoInstallEffective: z.boolean(),
+  geminiConfigExists: z.boolean(),
+  pluginDir: z.string(),
+  version: z.string().nullable(),
+});
+export type AgyHookStatus = z.output<typeof agyHookStatusSchema>;
+
+export const inspectAgyHookRpc = defineRpc({
+  name: "policies.inspect-agy-hook",
+  input: z.object({}),
+  output: agyHookStatusSchema,
+});
+
+export const syncAgyHookRpc = defineRpc({
+  name: "policies.sync-agy-hook",
+  input: z.object({ action: z.enum(["install", "remove"]) }),
+  output: agyHookStatusSchema,
+});
+
 /** Stored on `agent.metadata[POLICY_OVERRIDES_METADATA_KEY]` as `Record<policyId, "enable" | "disable">`. */
 export const POLICY_OVERRIDES_METADATA_KEY = "paseo-agent-policies.overrides";
 
@@ -61,6 +84,9 @@ export const policyEvaluationItemSchema = z.object({
   matched: z.boolean(),
   reason: z.enum([
     "matched",
+    "matched-on-demand",
+    "empty-triggers",
+    "hook-unsupported-provider",
     "forced-on",
     "master-disabled",
     "policy-disabled",
@@ -69,6 +95,7 @@ export const policyEvaluationItemSchema = z.object({
     "provider-mismatch",
     "workspace-mismatch",
   ]),
+  effectiveDelivery: z.enum(["always", "on-demand"]).nullable(),
   renderedBody: z.string().nullable(),
   resolvedProfiles: z.record(
     z.string(),
@@ -95,6 +122,8 @@ export const previewPoliciesRpc = defineRpc({
   output: z.object({
     injectedPrompt: z.string().nullable(),
     matchedCount: z.number().int(),
+    onDemandPrompt: z.string().nullable(),
+    onDemandCount: z.number().int(),
     items: z.array(policyEvaluationItemSchema),
   }),
 });

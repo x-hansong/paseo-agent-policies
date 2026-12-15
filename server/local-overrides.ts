@@ -54,12 +54,15 @@ export function pruneLocalHostOverrides(input: LocalHostOverrides): LocalHostOve
   return {
     version: 1,
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    ...(input.agyHookAutoInstall !== undefined ? { agyHookAutoInstall: input.agyHookAutoInstall } : {}),
     policies: cleanedPolicies,
   };
 }
 
 export function hasAnyLocalOverrides(overrides: LocalHostOverrides): boolean {
-  return overrides.enabled !== undefined || Object.keys(overrides.policies).length > 0;
+  return overrides.enabled !== undefined ||
+    overrides.agyHookAutoInstall !== undefined ||
+    Object.keys(overrides.policies).length > 0;
 }
 
 export async function readLocalHostOverrides(customPath?: string): Promise<{

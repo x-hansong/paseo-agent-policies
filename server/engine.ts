@@ -10,6 +10,7 @@ import {
 import type {
   AgentPoliciesSettings,
   LocalHostOverrides,
+  PolicyAgentRole,
   PolicyProfileRef,
   PolicyRule,
 } from "../shared/settings.ts";
@@ -447,165 +448,101 @@ function escapeXmlAttr(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
+export function isAntigravityProvider(provider: string): boolean {
+  return (provider.trim().toLowerCase().split("/")[0] ?? "").includes("antigravity");
+}
+
+export interface OnDemandCompiledRule {
+  id: string;
+  name: string;
+  priority: number;
+  agentRole: PolicyAgentRole;
+  filePatterns: string[];
+  promptPatterns: string[];
+  renderedBlock: string;
+}
+
+function skipReason(
+  settings: AgentPoliciesSettings,
+  rule: PolicyRule,
+  context: PolicyEvaluationContext,
+): PolicyEvaluationItem["reason"] | null {
+  if (!settings.enabled) return "master-disabled";
+  if (!rule.enabled) return "policy-disabled";
+  const { agentRole, providers, workspacePatterns } = rule.scope;
+  if (agentRole === "root-only" && context.isSubagent) return "role-mismatch";
+  if (agentRole === "subagents-only" && !context.isSubagent) return "role-mismatch";
+  if (!matchesProvider(providers, context.provider)) return "provider-mismatch";
+  if (!matchesWorkspacePatterns(workspacePatterns, context.cwd)) return "workspace-mismatch";
+  if (rule.delivery.mode === "on-demand") {
+    if (!isAntigravityProvider(context.provider)) return "hook-unsupported-provider";
+    if (!rule.delivery.filePatterns.length && !rule.delivery.promptPatterns.length) {
+      return "empty-triggers";
+    }
+  }
+  return null;
+}
+
+function wrapBlocks(blocks: string[], onDemand = false): string | null {
+  if (!blocks.length) return null;
+  const delivery = onDemand ? ' delivery="on-demand"' : "";
+  return [
+    `<paseo-agent-policies count="${blocks.length}"${delivery}>`,
+    blocks.join("\n\n"),
+    "</paseo-agent-policies>",
+  ].join("\n");
+}
+
 export function evaluatePolicies(
   settings: AgentPoliciesSettings,
   context: PolicyEvaluationContext,
   profiles: readonly HostAgentProfile[],
-): {
-  injectedPrompt: string | null;
-  matchedCount: number;
-  items: PolicyEvaluationItem[];
-} {
-  const overrides = context.overrides ?? {};
-  const indexed = settings.policies.map((rule, idx) => ({ rule, idx }));
-  indexed.sort((a, b) => a.rule.priority - b.rule.priority || a.idx - b.idx);
-
+) {
   const items: PolicyEvaluationItem[] = [];
   const activeBlocks: string[] = [];
+  const onDemandRules: OnDemandCompiledRule[] = [];
 
-  for (const { rule } of indexed) {
-    const override = overrides[rule.id];
-
-    if (override === "disable") {
+  for (const rule of [...settings.policies].sort((a, b) => a.priority - b.priority)) {
+    const { id, name, priority } = rule;
+    const override = context.overrides?.[id];
+    const forced = override === "enable";
+    const skipped = override === "disable" ? "forced-off" :
+      forced ? null : skipReason(settings, rule, context);
+    if (skipped) {
       items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "forced-off",
-        renderedBody: null,
-        resolvedProfiles: {},
+        id, name, priority, matched: false, reason: skipped,
+        effectiveDelivery: null, renderedBody: null, resolvedProfiles: {},
       });
       continue;
     }
 
-    if (override === "enable") {
-      const { renderedBody, resolvedProfiles } = renderPolicyTemplate(rule, context, profiles);
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: true,
-        reason: "forced-on",
-        renderedBody,
-        resolvedProfiles,
-      });
-      activeBlocks.push(
-        `<policy id="${escapeXmlAttr(rule.id)}" name="${escapeXmlAttr(rule.name)}">\n${renderedBody}\n</policy>`,
-      );
-      continue;
-    }
-
-    if (!settings.enabled) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "master-disabled",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    if (!rule.enabled) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "policy-disabled",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    if (rule.scope.agentRole === "root-only" && context.isSubagent) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "role-mismatch",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    if (rule.scope.agentRole === "subagents-only" && !context.isSubagent) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "role-mismatch",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    if (!matchesProvider(rule.scope.providers, context.provider)) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "provider-mismatch",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    if (!matchesWorkspacePatterns(rule.scope.workspacePatterns, context.cwd)) {
-      items.push({
-        id: rule.id,
-        name: rule.name,
-        priority: rule.priority,
-        matched: false,
-        reason: "workspace-mismatch",
-        renderedBody: null,
-        resolvedProfiles: {},
-      });
-      continue;
-    }
-
-    const { renderedBody, resolvedProfiles } = renderPolicyTemplate(rule, context, profiles);
+    const effectiveDelivery = forced ? "always" : rule.delivery.mode;
+    const onDemand = effectiveDelivery === "on-demand";
+    const rendered = renderPolicyTemplate(rule, context, profiles);
     items.push({
-      id: rule.id,
-      name: rule.name,
-      priority: rule.priority,
-      matched: true,
-      reason: "matched",
-      renderedBody,
-      resolvedProfiles,
+      id, name, priority, matched: true, effectiveDelivery,
+      reason: forced ? "forced-on" : onDemand ? "matched-on-demand" : "matched",
+      ...rendered,
     });
-    activeBlocks.push(
-      `<policy id="${escapeXmlAttr(rule.id)}" name="${escapeXmlAttr(rule.name)}">\n${renderedBody}\n</policy>`,
-    );
+    const renderedBlock = `<policy id="${escapeXmlAttr(id)}" name="${escapeXmlAttr(name)}">\n${rendered.renderedBody}\n</policy>`;
+    if (onDemand) {
+      onDemandRules.push({
+        id, name, priority, agentRole: rule.scope.agentRole,
+        filePatterns: rule.delivery.filePatterns,
+        promptPatterns: rule.delivery.promptPatterns,
+        renderedBlock,
+      });
+    } else {
+      activeBlocks.push(renderedBlock);
+    }
   }
-
-  if (activeBlocks.length === 0) {
-    return {
-      injectedPrompt: null,
-      matchedCount: 0,
-      items,
-    };
-  }
-
-  const injectedPrompt = [
-    `<paseo-agent-policies count="${activeBlocks.length}">`,
-    activeBlocks.join("\n\n"),
-    `</paseo-agent-policies>`,
-  ].join("\n");
 
   return {
-    injectedPrompt,
+    injectedPrompt: wrapBlocks(activeBlocks),
     matchedCount: activeBlocks.length,
+    onDemandPrompt: wrapBlocks(onDemandRules.map((rule) => rule.renderedBlock), true),
+    onDemandCount: onDemandRules.length,
+    onDemandRules,
     items,
   };
 }

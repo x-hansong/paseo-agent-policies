@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import {
+  AGY_SESSION_BUNDLE_ENV_VAR,
+  POLICY_OVERRIDES_METADATA_KEY,
+} from "../shared/contracts.ts";
+import { agentPoliciesSettingsSchema, DEFAULT_PSTACK_ROUTING_POLICY } from "../shared/settings.ts";
+import {
+  ensureAgyHookInstalled,
+  inspectAgyHookStatus,
+  pruneStaleSessionBundles,
+  removeAgyHookInstalled,
+  removeSessionOnDemandBundle,
+  writeSessionOnDemandBundle,
+} from "../server/agy-hook.ts";
+import { evaluatePolicies, type OnDemandCompiledRule } from "../server/engine.ts";
+import {
+  ActiveSessions,
+  handleAgentOpenBefore,
+  handleSyncAgyHook,
+  handleWriteLocalOverrides,
+  refreshActiveSessionBundles,
+} from "../server/handlers.ts";
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return {
+    root,
+    local: path.join(root, "local.json"),
+    options: { geminiConfigDir: path.join(root, "config"), cacheBaseDir: path.join(root, "cache") },
+  };
+}
+
+const settings = agentPoliciesSettingsSchema.parse({
+  policies: [{ ...DEFAULT_PSTACK_ROUTING_POLICY, enabled: true }],
+});
+const context = { agentId: "agent", provider: "antigravity", workspaceId: null, cwd: "/", isSubagent: false };
+const evaluation = evaluatePolicies(settings, context, []);
+const rule = evaluation.onDemandRules[0]!;
+const post = {
+  hookEventName: "PostToolUse",
+  toolCall: { name: "read_file", args: { Path: "/home/me/.gemini/config/plugins/pstack/skills/poteto-mode/SKILL.md" } },
+};
+const pre = { hookEventName: "PreInvocation", invocationNum: 1 };
+const prompt = { ...pre, invocationNum: 0, lastUserInput: "/poteto-mode 帮我重构" };
+const injection = { injectSteps: [{ systemMessage: { systemMessage: evaluation.onDemandPrompt } }] };
+
+function run(dir: string, file: string | undefined, payload: unknown) {
+  const env = { ...process.env };
+  if (file) env[AGY_SESSION_BUNDLE_ENV_VAR] = file;
+  else delete env[AGY_SESSION_BUNDLE_ENV_VAR];
+  const result = spawnSync(process.execPath, ["./hook.mjs"], {
+    cwd: dir, env, encoding: "utf8", timeout: 5000,
+    input: typeof payload === "string" ? payload : JSON.stringify(payload),
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const output = JSON.parse(result.stdout);
+  assert.equal(result.stdout, JSON.stringify(output) + "\n");
+  return output;
+}
+
+async function session(t: TestContext, rules: OnDemandCompiledRule[] = [rule]) {
+  const { root, options } = await fixture(t);
+  const dir = await ensureAgyHookInstalled(options);
+  const file = await writeSessionOnDemandBundle("../agent", rules, options);
+  assert.equal(path.dirname(file), path.join(options.cacheBaseDir, "sessions"));
+  if (process.platform !== "win32") assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const invoke = (payload: object, conversationId = "root") => run(dir, file, {
+    conversationId, artifactDirectoryPath: path.join(root, conversationId), ...payload,
+  });
+  return { root, file, options, invoke };
+}
+
+test("companion installs idempotently, validates strictly and removes cleanly", async t => {
+  const { options } = await fixture(t);
+  const before = await inspectAgyHookStatus(options);
+  assert.equal(before.geminiConfigExists, false);
+  assert.equal(before.installed, false);
+  const dir = await ensureAgyHookInstalled(options);
+  assert.deepEqual(await inspectAgyHookStatus(options), {
+    pluginDir: dir, installed: true, version: "0.4.0", autoInstallEffective: true, geminiConfigExists: true,
+  });
+  const files = ["plugin.json", "hooks.json", "hook.mjs"].map(name => path.join(dir, name));
+  for (const file of files) await utimes(file, 1, 1);
+  await ensureAgyHookInstalled(options);
+  for (const file of files) assert.equal((await stat(file)).mtimeMs, 1000);
+  const validation = spawnSync("agy", ["plugin", "validate", "--strict", "--json", dir], { encoding: "utf8" });
+  if ((validation.error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+    assert.ifError(validation.error);
+    assert.equal(validation.status, 0, validation.stdout + validation.stderr);
+    const report = JSON.parse(validation.stdout);
+    assert.equal(report.components.hooks, 1);
+    assert.ok(report.findings.every((finding: { severity: string }) => finding.severity === "note"));
+  }
+  await removeAgyHookInstalled(options);
+  await removeAgyHookInstalled(options);
+  assert.equal((await inspectAgyHookStatus(options)).installed, false);
+});
+
+test("drains large input without a bundle and fails open for missing or malformed input", async t => {
+  const { root, options } = await fixture(t);
+  const dir = await ensureAgyHookInstalled({ ...options, nodeExecPath: "/opt/paseo" });
+  assert.deepEqual(run(dir, undefined, { input: "界".repeat(500000) }), {});
+  const missing = path.join(root, "missing.json");
+  assert.deepEqual(run(dir, missing, { ...prompt, conversationId: "c" }), {});
+  assert.deepEqual(run(dir, missing, "{"), {});
+  assert.deepEqual(run(dir, missing, prompt), {});
+});
+
+test("skill read queues a single injection, deduplicated across invocations and turns", async t => {
+  const { invoke } = await session(t);
+  assert.deepEqual(invoke(post), {});
+  assert.deepEqual(invoke(post), {});
+  assert.deepEqual(invoke(pre), injection);
+  assert.deepEqual(invoke({ ...pre, invocationNum: 2 }), {});
+  assert.deepEqual(invoke(prompt), {});
+});
+
+test("first-turn prompt injects immediately and deduplicates later reads without artifacts", async t => {
+  const { invoke } = await session(t);
+  const fallback = (event: object) => invoke({ ...event, artifactDirectoryPath: undefined });
+  assert.deepEqual(fallback({ ...prompt, invocationNum: 1 }), {});
+  assert.deepEqual(fallback(prompt), injection);
+  assert.deepEqual(fallback(post), {});
+  assert.deepEqual(fallback(pre), {});
+});
+
+test("root claim protects native child conversations across bundle refresh and resume", async t => {
+  const rules: OnDemandCompiledRule[] = [rule,
+    { ...rule, id: "child", agentRole: "subagents-only", renderedBlock: "child" },
+    { ...rule, id: "all", agentRole: "all", renderedBlock: "all" },
+  ];
+  const { invoke, file, options } = await session(t, rules);
+  assert.deepEqual(invoke({ hookEventName: "SessionStart" }), {});
+  await writeSessionOnDemandBundle("../agent", rules, { ...options, resetRootClaim: false });
+  assert.deepEqual(JSON.parse(await readFile(file + ".root.json", "utf8")), { rootConversationId: "root" });
+  assert.deepEqual(invoke(post, "child"), {});
+  const message = invoke(pre, "child").injectSteps[0].systemMessage.systemMessage;
+  assert.equal(message, '<paseo-agent-policies count="2" delivery="on-demand">\nchild\n\nall\n</paseo-agent-policies>');
+  assert.deepEqual(invoke(prompt, "child"), {});
+  assert.match(invoke(prompt).injectSteps[0].systemMessage.systemMessage, /pstack-paseo-routing/);
+  await writeSessionOnDemandBundle("../agent", [rule], { ...options, resetRootClaim: true });
+  assert.deepEqual(invoke({ hookEventName: "SessionStart" }, "new-root"), {});
+  assert.deepEqual(invoke(post, "new-child"), {});
+  assert.deepEqual(invoke(pre, "new-child"), {});
+  assert.deepEqual(invoke(prompt, "new-root"), injection);
+});
+
+test("path exclusions, regex prompts and stale pending rules", async t => {
+  const custom = { ...rule, filePatterns: ["/src", "!*/skip/?ile.md"], promptPatterns: ["/[/", "/^hello/i"] };
+  const { invoke, options, file } = await session(t, [custom]);
+  const read = (file_path: string) => invoke({ ...post, toolCall: { args: { file_path } } });
+  read("/src/skip/file.md");
+  assert.deepEqual(invoke(pre), {});
+  read("/src/ok");
+  await writeSessionOnDemandBundle("../agent", [], options);
+  assert.deepEqual(invoke(pre), {});
+  await writeSessionOnDemandBundle("../agent", [custom], options);
+  assert.deepEqual(invoke(pre), {});
+  assert.deepEqual(invoke({ ...prompt, lastUserInput: "HELLO" }), injection);
+  await utimes(file, 1, 1);
+  await pruneStaleSessionBundles(undefined, options);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  await assert.rejects(stat(file + ".root.json"), { code: "ENOENT" });
+  await removeSessionOnDemandBundle("../agent", options);
+});
+
+test("interactive launch, host opt-out, live settings and Composer force-on", async t => {
+  const { options, local } = await fixture(t);
+  const sessions = new ActiveSessions();
+  const values = structuredClone(settings);
+  const handle = {
+    async read() { return { status: "ready" as const, revision: "1", values }; },
+    subscribe: () => () => {},
+  };
+  const hook = {
+    paseo: { config: { get: async () => ({ config: { agentProfiles: [
+      { id: "123", name: "backend", provider: "codex", model: "test-model" },
+    ] } }) } },
+  } as unknown as Parameters<typeof handleAgentOpenBefore>[1];
+  const open = (metadata = {}) => handleAgentOpenBefore({
+    agentId: "agent", provider: "antigravity", cwd: "/", workspaceId: "ws", reason: "create",
+    purpose: "interactive", title: "test", background: false, labels: {}, metadata,
+    env: { EXISTING: "1" }, tools: [], mcpServers: {},
+  }, hook, handle, local, options, sessions);
+  const request = await open();
+  assert.equal(request?.appendSystemPrompt, undefined);
+  assert.equal(request?.env?.EXISTING, "1");
+  const file = request?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  assert.equal((await inspectAgyHookStatus(options)).installed, true);
+  assert.match(await readFile(file, "utf8"), /codex\/test-model/);
+  await writeFile(file + ".root.json", "claim");
+  values.policies[0]!.template = "edited {{var:extra_notes}}";
+  await refreshActiveSessionBundles(sessions, handle, local, options);
+  assert.match(await readFile(file, "utf8"), /edited/);
+  await handleWriteLocalOverrides({ overrides: { version: 1, policies: {
+    [rule.id]: { profiles: {}, vars: { extra_notes: "local-update" } },
+  } } }, local, options, sessions, handle);
+  assert.match(await readFile(file, "utf8"), /edited local-update/);
+  assert.equal(await readFile(file + ".root.json", "utf8"), "claim");
+  const removed = await handleSyncAgyHook({ action: "remove" }, local, options);
+  assert.equal(removed.autoInstallEffective, false);
+  const { overrides } = await handleWriteLocalOverrides({
+    overrides: { version: 1, policies: {} },
+  }, local, options);
+  assert.equal(overrides.agyHookAutoInstall, false);
+  await open();
+  assert.equal((await inspectAgyHookStatus(options)).installed, false);
+  const installed = await handleSyncAgyHook({ action: "install" }, local, options);
+  assert.equal(installed.autoInstallEffective, true);
+  assert.equal(installed.installed, true);
+  const forced = await open({ [POLICY_OVERRIDES_METADATA_KEY]: { [rule.id]: "enable" } });
+  assert.match(forced?.appendSystemPrompt?.[0] ?? "", /edited/);
+  assert.equal(forced?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], undefined);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+});

@@ -46,6 +46,16 @@ export const policyBindingsSchema = z.object({
 });
 export type PolicyBindings = z.output<typeof policyBindingsSchema>;
 
+export const policyDeliveryModeSchema = z.enum(["always", "on-demand"]);
+export type PolicyDeliveryMode = z.output<typeof policyDeliveryModeSchema>;
+
+export const policyDeliverySchema = z.object({
+  mode: policyDeliveryModeSchema.default("always"),
+  filePatterns: z.array(z.string().trim().min(1).max(400)).max(64).default([]),
+  promptPatterns: z.array(z.string().trim().min(1).max(300)).max(64).default([]),
+});
+export type PolicyDelivery = z.output<typeof policyDeliverySchema>;
+
 export const policyRuleSchema = z.object({
   id: z
     .string()
@@ -58,6 +68,7 @@ export const policyRuleSchema = z.object({
   enabled: z.boolean().default(true),
   /** Lower numbers are injected earlier when multiple policies match. */
   priority: z.number().int().min(-1000).max(10000).default(100),
+  delivery: policyDeliverySchema.default({ mode: "always", filePatterns: [], promptPatterns: [] }),
   scope: policyScopeSchema.default({
     providers: ["*"],
     workspacePatterns: [],
@@ -114,6 +125,7 @@ export const DEFAULT_MONITOR_DELEGATION_POLICY: PolicyRule = {
     "仅将外部阻塞轮询与长耗时守候委托给独立 Paseo 子 Agent 并立即结束当前回合，按 ETA 分档与超 ETA 退避、优先原生可打断等待工具，完全保留 agy 内置并发子 Agent（探索/审查/编码）。",
   enabled: true,
   priority: 100,
+  delivery: { mode: "always", filePatterns: [], promptPatterns: [] },
   scope: {
     providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
@@ -175,6 +187,7 @@ export const DEFAULT_ROUTINE_CHORES_POLICY: PolicyRule = {
     "将高噪音、机械耗时的只读杂活（日志排查、测试矩阵定位、外部调研、跨仓盘点）分流给独立 Paseo 子 Agent，主会话专注设计与核心实现。",
   enabled: true,
   priority: 150,
+  delivery: { mode: "always", filePatterns: [], promptPatterns: [] },
   scope: {
     providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
@@ -234,6 +247,7 @@ export const DEFAULT_INDEPENDENT_REVIEW_POLICY: PolicyRule = {
     "低打扰的跨模型只读 Code Review 与根因诊断策略：日常小改动不主动触发，仅在用户要求、重要改动交付前或连续修复受阻时委派独立审查角色。",
   enabled: true,
   priority: 200,
+  delivery: { mode: "always", filePatterns: [], promptPatterns: [] },
   scope: {
     providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
     workspacePatterns: [],
@@ -255,8 +269,59 @@ export const DEFAULT_INDEPENDENT_REVIEW_POLICY: PolicyRule = {
   template: DEFAULT_REVIEW_TEMPLATE,
 };
 
+export const DEFAULT_PSTACK_FILE_PATTERNS = [
+  "*/plugins/pstack/skills/poteto-mode/*",
+  "*/plugins/pstack/skills/arena/*",
+  "*/plugins/pstack/skills/interrogate/*",
+  "*/plugins/pstack/skills/thermos/*",
+];
+export const DEFAULT_PSTACK_PROMPT_PATTERNS = [
+  "/poteto-mode", "poteto-mode", "/arena", "/interrogate", "/thermos",
+];
+
+export const DEFAULT_PSTACK_ROUTING_POLICY: PolicyRule = {
+  id: "pstack-paseo-routing",
+  name: "pstack / poteto-mode 按需跨模型路由",
+  description: "读取 pstack 技能文件或命中指令时，按任务分配原生子会话与 Paseo Profile。",
+  enabled: false,
+  priority: 250,
+  delivery: {
+    mode: "on-demand",
+    filePatterns: [...DEFAULT_PSTACK_FILE_PATTERNS],
+    promptPatterns: [...DEFAULT_PSTACK_PROMPT_PATTERNS],
+  },
+  scope: {
+    providers: ["better-paseo-antigravity", "better-paseo-antigravity-custom", "antigravity"],
+    workspacePatterns: [],
+    agentRole: "root-only",
+    composerControl: true,
+  },
+  bindings: {
+    profiles: {
+      backend: { id: "", name: "" },
+      backend_high: { id: "", name: "" },
+      reviewer: { id: "", name: "" },
+      worker: { id: "", name: "" },
+    },
+    vars: { extra_notes: "明确委派范围和验收命令；审查只读，子会话不得递归委派。" },
+  },
+  template: `### pstack / poteto-mode 跨模型协作
+若无 paseo MCP（create_agent、create_workspace），按 agy-tools.md 执行。工具可用时：
+1. 当前主会话模型（如 Gemini 4 Neon / Carbon）负责设计、UI、文档、小改动、diff 审查和最终验证。多文件后端实现先用 create_workspace（isolation: "worktree"）隔离，在该工作区调用 create_agent：
+{{profile:backend}}
+涉及并发、状态机、存储或协议时改用：
+{{profile:backend_high}}
+2. interrogate、arena（含 Phase C 交叉评判）及高风险变更的 thermos 使用原生 Gemini invoke_subagent 与不同模型的 Paseo 角色配对。审查与交叉评判用：
+{{profile:reviewer}}
+独立执行用：
+{{profile:worker}}
+所有 Paseo 委派设置 notifyOnFinish: true，被动等待回报，禁止轮询。
+3. 单模型家族轻量技能 how、why、no-comments、recall、reflect、setup-pstack 和轻量 swarm 仅用原生 invoke_subagent。
+4. {{var:extra_notes}}`,
+};
+
 export interface PolicyPresetDefinition {
-  presetId: "monitor-delegation" | "routine-chores" | "independent-review" | "custom-guardrail";
+  presetId: "monitor-delegation" | "routine-chores" | "independent-review" | "custom-guardrail" | "pstack-routing";
   defaultRule: PolicyRule;
 }
 
@@ -281,6 +346,7 @@ export const POLICY_PRESETS: readonly PolicyPresetDefinition[] = [
       description: "注入自定义编码约定、资源租约规则、Git 护栏或输出偏好。",
       enabled: false,
       priority: 300,
+      delivery: { mode: "always", filePatterns: [], promptPatterns: [] },
       scope: {
         providers: ["*"],
         workspacePatterns: [],
@@ -298,6 +364,10 @@ export const POLICY_PRESETS: readonly PolicyPresetDefinition[] = [
 请在当前会话中遵守以下策略要求：
 {{var:rules}}`,
     },
+  },
+  {
+    presetId: "pstack-routing",
+    defaultRule: DEFAULT_PSTACK_ROUTING_POLICY,
   },
 ];
 
@@ -329,6 +399,7 @@ export type LocalPolicyRuleOverride = z.output<typeof localPolicyRuleOverrideSch
 
 export const localHostOverridesSchema = z.object({
   version: z.literal(1).default(1),
+  agyHookAutoInstall: z.boolean().optional(),
   /** Optional master switch override on this host (`undefined` = follow shared `settings.enabled`). */
   enabled: z.boolean().optional(),
   /** Per-policy local overrides keyed by `policy.id`. */
