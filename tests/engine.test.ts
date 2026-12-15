@@ -666,6 +666,23 @@ test("provider matching supports better-paseo-antigravity-custom, wildcards, and
     isRuleEffectiveForComposer(enabledPstack, undefined, "better-paseo-antigravity", true),
     { autoOn: true, effectiveOn: true, autoDelivery: "on-demand", effectiveDelivery: "on-demand" },
   );
+  // When Antigravity hook is removed or disabled on host (agyHookAvailable=false), Composer reports inactive unless forced-on
+  assert.deepEqual(
+    isRuleEffectiveForComposer(enabledPstack, undefined, "better-paseo-antigravity", true, false),
+    { autoOn: false, effectiveOn: false, autoDelivery: null, effectiveDelivery: null },
+  );
+  assert.deepEqual(
+    isRuleEffectiveForComposer(enabledPstack, "enable", "better-paseo-antigravity", true, false),
+    { autoOn: false, effectiveOn: true, autoDelivery: null, effectiveDelivery: "always" },
+  );
+  assert.equal(
+    cycleDraftOverride(enabledPstack, undefined, "better-paseo-antigravity", true, false),
+    "enable",
+  );
+  assert.equal(
+    cycleDraftOverride(enabledPstack, "enable", "better-paseo-antigravity", true, false),
+    null,
+  );
   assert.deepEqual(
     isRuleEffectiveForComposer({ ...enabledPstack, scope: { ...enabledPstack.scope, providers: ["*"] } }, undefined, "codex", true),
     { autoOn: false, effectiveOn: false, autoDelivery: null, effectiveDelivery: null },

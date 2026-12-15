@@ -66,6 +66,8 @@ export const EN_MESSAGES = {
   languageZh: "简体中文",
   agyHookRowLabel: "Antigravity On-Demand Hook ({{host}})",
   agyHookStatusInstalled: "Installed (v{{version}}) · {{path}}",
+  agyHookStatusDisabledInAgy:
+    "Installed (v{{version}}), but disabled in Antigravity config.json · {{path}}",
   agyHookStatusNotInstalled: "Not installed ({{reason}}) · {{path}}",
   agyHookReasonOptedOut: "auto-install paused on this host",
   agyHookReasonNoGeminiDir: "~/.gemini/config not detected yet",
@@ -177,6 +179,8 @@ export const EN_MESSAGES = {
   previewCopyBtn: "Copy Prompt",
   previewCopyOnDemandBtn: "Copy On-Demand Bundle",
   previewNoMatch: "No policies matched this context — nothing will be appended to System Prompt.",
+  previewZeroStartupWithOnDemand:
+    "0 startup System Prompt policies (0 startup bytes) — only on-demand Hook policies below are armed.",
   previewMatchedSummary: "{{count}} policy block(s) will be appended to System Prompt:",
   previewOnDemandSummary:
     "{{count}} on-demand policy block(s) armed via Antigravity Hook (0 startup bytes; injected once on trigger):",
@@ -184,6 +188,7 @@ export const EN_MESSAGES = {
   "reason_matched-on-demand": "Armed (On-Demand Hook)",
   "reason_empty-triggers": "Skipped (No triggers)",
   "reason_hook-unsupported-provider": "Skipped (Antigravity Hook only)",
+  "reason_hook-disabled": "Skipped (Hook removed or disabled)",
   "reason_forced-on": "Forced ON",
   "reason_master-disabled": "Master switch OFF",
   "reason_policy-disabled": "Disabled",
@@ -255,6 +260,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   languageZh: "简体中文",
   agyHookRowLabel: "Antigravity 按需注入 Hook（{{host}}）",
   agyHookStatusInstalled: "已自动安装 (v{{version}}) · {{path}}",
+  agyHookStatusDisabledInAgy:
+    "已安装 (v{{version}})，但在 Antigravity config.json 中被禁用 · {{path}}",
   agyHookStatusNotInstalled: "未安装（{{reason}}）· {{path}}",
   agyHookReasonOptedOut: "本机已暂停自动安装",
   agyHookReasonNoGeminiDir: "尚未检测到 ~/.gemini/config",
@@ -366,6 +373,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   previewCopyBtn: "复制渲染结果",
   previewCopyOnDemandBtn: "复制按需注入内容",
   previewNoMatch: "当前模拟条件下无匹配策略 — 不会向 System Prompt 追加任何内容。",
+  previewZeroStartupWithOnDemand:
+    "启动常驻策略 0 条（启动 0 字节）— 仅下方按需 Hook 策略待命。",
   previewMatchedSummary: "当前模拟条件下将向 System Prompt 注入 {{count}} 条策略块：",
   previewOnDemandSummary:
     "另有 {{count}} 条按需策略已通过 Antigravity Hook 待命（启动 0 字节，触发时单次注入）：",
@@ -373,6 +382,7 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   "reason_matched-on-demand": "按需 Hook 待命",
   "reason_empty-triggers": "未配置触发条件",
   "reason_hook-unsupported-provider": "仅支持 Antigravity Hook",
+  "reason_hook-disabled": "Hook 已移除或被禁用",
   "reason_forced-on": "单会话强制开启",
   "reason_master-disabled": "全局开关已关",
   "reason_policy-disabled": "未启用",

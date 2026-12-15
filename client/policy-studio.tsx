@@ -221,7 +221,13 @@ function PolicyStudioInner({
     onSuccess: (res, action) => {
       queryClient.setQueryData(["paseo-agent-policies", "agy-hook", hostId], res);
       void queryClient.invalidateQueries({
-        queryKey: ["paseo-agent-policies", "local-overrides", hostId],
+        queryKey: ["paseo-agent-policies", "agy-hook"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "local-overrides"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "preview"],
       });
       toast.show(
         t(action === "install" ? "agyHookInstalledToast" : "agyHookRemovedToast", {
@@ -769,18 +775,25 @@ function PolicyStudioInner({
                   </Text>
                   <Text
                     style={{
-                      color: agyHookStatus.installed
+                      color: agyHookStatus.ready
                         ? colors.statusSuccess
-                        : colors.foregroundMuted,
+                        : agyHookStatus.installed
+                          ? colors.statusWarning
+                          : colors.foregroundMuted,
                       fontSize: 11,
                       lineHeight: 16,
                     }}
                   >
                     {agyHookStatus.installed
-                      ? t("agyHookStatusInstalled", {
-                          version: agyHookStatus.version ?? "0.4.0",
-                          path: agyHookStatus.pluginDir,
-                        })
+                      ? agyHookStatus.enabledInAgyConfig
+                        ? t("agyHookStatusInstalled", {
+                            version: agyHookStatus.version ?? "0.4.0",
+                            path: agyHookStatus.pluginDir,
+                          })
+                        : t("agyHookStatusDisabledInAgy", {
+                            version: agyHookStatus.version ?? "0.4.0",
+                            path: agyHookStatus.pluginDir,
+                          })
                       : t("agyHookStatusNotInstalled", {
                           reason: !agyHookStatus.autoInstallEffective
                             ? t("agyHookReasonOptedOut")
@@ -1262,31 +1275,6 @@ function PolicyStudioInner({
                       gap: 10,
                     }}
                   >
-                    <View
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: 6,
-                        backgroundColor: colors.surface2,
-                        borderWidth: rule.delivery.mode === "on-demand" ? 1 : 0,
-                        borderColor: colors.accent,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          color:
-                            rule.delivery.mode === "on-demand"
-                              ? colors.accent
-                              : colors.foregroundMuted,
-                          fontSize: 11,
-                          fontWeight: rule.delivery.mode === "on-demand" ? "600" : "400",
-                        }}
-                      >
-                        {rule.delivery.mode === "on-demand"
-                          ? t("badgeDeliveryOnDemand")
-                          : t("badgeDeliveryAlways")}
-                      </Text>
-                    </View>
                     {isLocallyOverridden ? (
                       <Pressable
                         accessibilityRole="button"
@@ -1453,7 +1441,9 @@ function PolicyStudioInner({
               <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
                 {previewQuery.data?.injectedPrompt
                   ? t("previewMatchedSummary", { count: previewQuery.data.matchedCount })
-                  : t("previewNoMatch")}
+                  : (previewQuery.data?.onDemandCount ?? 0) > 0
+                    ? t("previewZeroStartupWithOnDemand")
+                    : t("previewNoMatch")}
               </Text>
 
               <View style={{ flexDirection: "row", gap: 8 }}>

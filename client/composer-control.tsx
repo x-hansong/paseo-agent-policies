@@ -10,6 +10,7 @@ import { useCallback, useMemo } from "react";
 import {
   POLICY_ATTACHMENT_SOURCE_ID,
   POLICY_OVERRIDES_METADATA_KEY,
+  inspectAgyHookRpc,
   readLocalOverridesRpc,
   renderPolicyAttachmentRpc,
 } from "../shared/contracts";
@@ -39,6 +40,7 @@ export function createComposerPoliciesControl(
     const composer = useComposer();
     const settingsState = useSettings(agentPoliciesSettings);
     const readLocalOverrides = useRpc(readLocalOverridesRpc);
+    const inspectAgyHook = useRpc(inspectAgyHookRpc);
     const renderAttachment = useRpc(renderPolicyAttachmentRpc);
     const toast = useToast();
     const { t } = usePoliciesI18n();
@@ -47,6 +49,16 @@ export function createComposerPoliciesControl(
       queryKey: ["paseo-agent-policies", "local-overrides"],
       queryFn: () => readLocalOverrides({}),
     });
+
+    const agyHookQuery = useQuery({
+      queryKey: ["paseo-agent-policies", "agy-hook"],
+      queryFn: () => inspectAgyHook({}),
+    });
+
+    const agyHookAvailable = agyHookQuery.data
+      ? agyHookQuery.data.enabledInAgyConfig &&
+        (agyHookQuery.data.installed || agyHookQuery.data.autoInstallEffective)
+      : localQuery.data?.overrides.agyHookAutoInstall !== false;
 
     const sharedSettings =
       settingsState.status === "ready"
@@ -81,6 +93,7 @@ export function createComposerPoliciesControl(
           overrides[rule.id],
           composer.agent.provider,
           settings.enabled,
+          agyHookAvailable,
         );
         if (effectiveOn) {
           count += 1;
@@ -92,6 +105,7 @@ export function createComposerPoliciesControl(
       settings.enabled,
       overrides,
       composer.agent.provider,
+      agyHookAvailable,
     ]);
 
     const attachedCount = attachedIds.size;
@@ -126,6 +140,7 @@ export function createComposerPoliciesControl(
           ov,
           composer.agent.provider,
           settings.enabled,
+          agyHookAvailable,
         );
 
         const activeGlyph = effectiveDelivery === "on-demand" ? "~ " : "✓ ";
@@ -172,6 +187,7 @@ export function createComposerPoliciesControl(
         overrides,
         settings.enabled,
         composer.agent.provider,
+        agyHookAvailable,
         t,
       ],
     );
@@ -259,6 +275,7 @@ export function createComposerPoliciesControl(
           overrides[rule.id],
           composer.agent.provider,
           settings.enabled,
+          agyHookAvailable,
         );
         const nextMap = { ...overrides };
         if (nextDisposition === null) {
@@ -276,6 +293,7 @@ export function createComposerPoliciesControl(
         composer,
         settings.policies,
         settings.enabled,
+        agyHookAvailable,
         isRunningAgent,
         attachedIds,
         renderAttachment,

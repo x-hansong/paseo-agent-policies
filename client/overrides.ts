@@ -124,6 +124,7 @@ function computeAutoDelivery(
   effectiveRule: PolicyRule,
   currentProvider: string | null,
   effectiveMasterEnabled: boolean,
+  agyHookAvailable = true,
 ): "always" | "on-demand" | null {
   const scopeMatches =
     effectiveMasterEnabled &&
@@ -133,6 +134,7 @@ function computeAutoDelivery(
   if (!scopeMatches) return null;
 
   if (effectiveRule.delivery.mode === "on-demand") {
+    if (!agyHookAvailable) return null;
     const hasTriggers =
       effectiveRule.delivery.filePatterns.length > 0 ||
       effectiveRule.delivery.promptPatterns.length > 0;
@@ -147,13 +149,19 @@ export function isRuleEffectiveForComposer(
   override: SessionPolicyOverride | undefined,
   currentProvider: string | null,
   effectiveMasterEnabled: boolean,
+  agyHookAvailable = true,
 ): {
   autoOn: boolean;
   effectiveOn: boolean;
   autoDelivery?: "always" | "on-demand" | null;
   effectiveDelivery?: "always" | "on-demand" | null;
 } {
-  const autoDelivery = computeAutoDelivery(effectiveRule, currentProvider, effectiveMasterEnabled);
+  const autoDelivery = computeAutoDelivery(
+    effectiveRule,
+    currentProvider,
+    effectiveMasterEnabled,
+    agyHookAvailable,
+  );
   const autoOn = autoDelivery !== null;
   const effectiveDelivery =
     override === "enable" ? "always" : override === "disable" ? null : autoDelivery;
@@ -166,8 +174,14 @@ export function cycleDraftOverride(
   currentOverride: SessionPolicyOverride | undefined,
   currentProvider: string | null,
   effectiveMasterEnabled: boolean,
+  agyHookAvailable = true,
 ): SessionPolicyOverride | null {
-  const autoDelivery = computeAutoDelivery(effectiveRule, currentProvider, effectiveMasterEnabled);
+  const autoDelivery = computeAutoDelivery(
+    effectiveRule,
+    currentProvider,
+    effectiveMasterEnabled,
+    agyHookAvailable,
+  );
   const autoMatches = autoDelivery !== null;
 
   if (autoDelivery === "on-demand") {
