@@ -5,9 +5,13 @@ import type {
   PluginSessionOpenRequest,
   PluginSettings,
 } from "@getpaseo/plugin/server";
-import { AGY_SESSION_BUNDLE_ENV_VAR } from "../shared/contracts.ts";
+import {
+  AGY_SESSION_BUNDLE_ENV_VAR,
+  POLICY_RUNTIME_STATE_METADATA_KEY,
+} from "../shared/contracts.ts";
 import type {
   AgyHookStatus,
+  PolicyEvaluationItem,
   inspectAgyHookRpc,
   syncAgyHookRpc,
   inspectEnvironmentRpc,
@@ -105,16 +109,57 @@ function isAgyHookAvailableForHost(status: AgyHookStatus) {
   return status.enabledInAgyConfig && (status.installed || status.autoInstallEffective);
 }
 
+export interface TrackedActiveSession extends PolicyEvaluationContext {
+  hookLoadedAtOpen: boolean;
+  startupAlwaysIds: string[];
+}
+
+function publishRuntimeMetadata(
+  paseo: PluginHandlerContext["paseo"] | undefined,
+  agentId: string,
+  alwaysIds: string[],
+  onDemandIds: string[],
+) {
+  const agentsApi = (
+    paseo as
+      | {
+          agents?: {
+            ref?: (id: string) => {
+              setMetadata?: (patch: Record<string, unknown>) => Promise<void>;
+            };
+          };
+        }
+      | undefined
+  )?.agents;
+  const setMeta = agentsApi?.ref?.(agentId)?.setMetadata;
+  if (typeof setMeta !== "function") return;
+  // Start without `await` so `agent.open.before` never deadlocks waiting on the opening agent.
+  void setMeta({
+    [POLICY_RUNTIME_STATE_METADATA_KEY]: {
+      alwaysIds,
+      onDemandIds,
+    },
+  }).catch(() => {});
+}
+
 export class ActiveSessions {
   paseo?: PluginHandlerContext["paseo"];
-  contexts = new Map<string, PolicyEvaluationContext>();
+  contexts = new Map<string, TrackedActiveSession>();
   profiles: HostAgentProfile[] = [];
 
-  remember(session: PolicyEvaluationContext, profiles: HostAgentProfile[]): string | undefined {
+  remember(
+    session: PolicyEvaluationContext,
+    profiles: HostAgentProfile[],
+    options: { hookLoadedAtOpen?: boolean; startupAlwaysIds?: string[] } = {},
+  ): string | undefined {
     if (!isAntigravityProvider(session.provider)) return;
     this.profiles = profiles;
     this.contexts.delete(session.agentId);
-    this.contexts.set(session.agentId, session);
+    this.contexts.set(session.agentId, {
+      ...session,
+      hookLoadedAtOpen: options.hookLoadedAtOpen ?? true,
+      startupAlwaysIds: options.startupAlwaysIds ?? [],
+    });
     if (this.contexts.size > 1024) {
       const oldest = this.contexts.keys().next();
       if (!oldest.done) {
@@ -138,9 +183,9 @@ export async function refreshActiveSessionBundles(
   ]);
   const effective = mergeSettingsWithLocalOverrides(shared, overrides);
   const status = await inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
-  const agyHookAvailable = isAgyHookAvailableForHost(status);
   if (sessions.paseo) sessions.profiles = await fetchHostProfiles(sessions.paseo);
   await Promise.all(Array.from(sessions.contexts.values(), async session => {
+    const agyHookAvailable = session.hookLoadedAtOpen && status.ready;
     const { onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, sessions.profiles);
     if (onDemandRules.length) {
       await writeSessionOnDemandBundle(session.agentId, onDemandRules, hookOptions);
@@ -148,6 +193,12 @@ export async function refreshActiveSessionBundles(
       // A later edit can re-enable the bundle while native children are still running.
       await removeSessionOnDemandBundle(session.agentId, { ...hookOptions, keepRootClaim: true });
     }
+    publishRuntimeMetadata(
+      sessions.paseo,
+      session.agentId,
+      session.startupAlwaysIds,
+      onDemandRules.map((r) => r.id),
+    );
   }));
 }
 
@@ -183,33 +234,53 @@ export async function handleAgentOpenBefore(
   const logSetupError = (err: unknown) =>
     console.error("[paseo-agent-policies] on-demand hook setup failed:", err);
   let agyHookAvailable = false;
+  let hookLoadedAtOpen = false;
+  let hookSetupFailed = false;
   if (isAgy) {
     try {
-      agyHookAvailable = isAgyHookAvailableForHost(await inspectAgyHookStatus(hookOptions, autoInstall));
+      let status = await inspectAgyHookStatus(hookOptions, autoInstall);
+      if (isAgyHookAvailableForHost(status) && autoInstall) {
+        await ensureAgyHookInstalled(hookOptions);
+        status = await inspectAgyHookStatus(hookOptions, autoInstall);
+      }
+      hookLoadedAtOpen = status.ready;
+      agyHookAvailable = status.ready;
     } catch (err) {
+      hookSetupFailed = true;
       logSetupError(err);
     }
   }
-  const { injectedPrompt, onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, profiles);
+  const evaluation = evaluatePolicies(effective, { ...session, agyHookAvailable }, profiles);
+  const { injectedPrompt, onDemandRules } = evaluation;
+  const startupAlwaysIds = evaluation.items
+    .filter((item: PolicyEvaluationItem) => item.matched && item.effectiveDelivery === "always")
+    .map((item: PolicyEvaluationItem) => item.id);
+  let activeOnDemandIds: string[] = [];
   let bundlePath: string | undefined;
-  if (isAgy) {
+  if (isAgy && !hookSetupFailed) {
+    bundlePath = resolveSessionBundlePath(request.agentId, hookOptions);
     try {
-      const evictedId = sessions?.remember(session, profiles);
+      const evictedId = sessions?.remember(session, profiles, {
+        hookLoadedAtOpen,
+        startupAlwaysIds,
+      });
       if (evictedId !== undefined) {
         await removeSessionOnDemandBundle(evictedId, { ...hookOptions, keepRootClaim: true });
       }
-      if (agyHookAvailable && autoInstall) await ensureAgyHookInstalled(hookOptions);
       const resetRootClaim = request.reason === "create";
-      if (onDemandRules.length) {
+      if (onDemandRules.length && hookLoadedAtOpen) {
         await writeSessionOnDemandBundle(request.agentId, onDemandRules, { ...hookOptions, resetRootClaim });
+        activeOnDemandIds = onDemandRules.map((r) => r.id);
       } else {
         await removeSessionOnDemandBundle(request.agentId, { ...hookOptions, keepRootClaim: !resetRootClaim });
       }
-      if (agyHookAvailable) bundlePath = resolveSessionBundlePath(request.agentId, hookOptions);
     } catch (err) {
       logSetupError(err);
+      activeOnDemandIds = [];
+      bundlePath = undefined;
     }
   }
+  publishRuntimeMetadata(context.paseo, request.agentId, startupAlwaysIds, activeOnDemandIds);
   if (!injectedPrompt && !bundlePath) return undefined;
   return {
     ...request,

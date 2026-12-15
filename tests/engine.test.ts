@@ -43,6 +43,8 @@ import {
   isRuleEffectiveForComposer,
   matchesProviderClientSide,
   mergeClientEffectiveSettings,
+  readRuntimeStateFromMetadata,
+  resolveRunningRuleDelivery,
 } from "../client/overrides.ts";
 
 const SAMPLE_PROFILES: HostAgentProfile[] = [
@@ -694,4 +696,40 @@ test("provider matching supports better-paseo-antigravity-custom, wildcards, and
   assert.equal(step2, "disable");
   const step3 = cycleDraftOverride(enabledPstack, step2, "better-paseo-antigravity", true);
   assert.equal(step3, null);
+
+  // Running session Composer resolves server-recorded runtime state (workspace filters, subagents-only, hookLoadedAtOpen)
+  const wsFilteredRule = {
+    ...enabledPstack,
+    id: "ws-filtered",
+    scope: { ...enabledPstack.scope, workspacePatterns: ["/other"] },
+  };
+  const subagentRule = {
+    ...enabledPstack,
+    id: "subagent-rule",
+    scope: { ...enabledPstack.scope, agentRole: "subagents-only" as const },
+  };
+  const runtimeMeta = readRuntimeStateFromMetadata({
+    "paseo-agent-policies.runtime-state": {
+      alwaysIds: ["delegate-long-monitors"],
+      onDemandIds: ["subagent-rule"],
+    },
+  });
+  assert.deepEqual(
+    resolveRunningRuleDelivery(wsFilteredRule, runtimeMeta, undefined, "better-paseo-antigravity", true, true),
+    { effectiveOn: false, effectiveDelivery: null },
+  );
+  assert.deepEqual(
+    resolveRunningRuleDelivery(subagentRule, runtimeMeta, undefined, "better-paseo-antigravity", true, true),
+    { effectiveOn: true, effectiveDelivery: "on-demand" },
+  );
+  // If hook is subsequently removed (agyHookReady=false), running session stops reporting on-demand
+  assert.deepEqual(
+    resolveRunningRuleDelivery(subagentRule, runtimeMeta, undefined, "better-paseo-antigravity", true, false),
+    { effectiveOn: false, effectiveDelivery: null },
+  );
+  // Legacy fallback (no runtimeMeta): workspace-filtered rules do not falsely report active
+  assert.deepEqual(
+    resolveRunningRuleDelivery(wsFilteredRule, null, undefined, "better-paseo-antigravity", true, true),
+    { effectiveOn: false, effectiveDelivery: null },
+  );
 });

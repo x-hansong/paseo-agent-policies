@@ -270,9 +270,14 @@ test("removed and config-disabled hooks suppress preview and live delivery", asy
   await refresh();
   await assert.rejects(stat(file), { code: "ENOENT" });
   assert.equal(await readFile(file + ".root.json", "utf8"), "claim");
-  assert.equal(await open(), undefined);
+  // Opening while hook is removed reserves env path, marks hookLoadedAtOpen=false until reopened after reinstall
+  const openedWhileRemoved = await open();
+  assert.equal(openedWhileRemoved?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], file);
   await handleSyncAgyHook({ action: "install" }, local, options);
   await refresh();
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  // Reopening after reinstall loads the hook and writes the bundle
+  await open();
   assert.ok(await stat(file));
   await writeFile(path.join(options.geminiConfigDir, "config.json"), JSON.stringify({
     plugins: { "paseo-agent-policies": { enabled: false } },
@@ -285,7 +290,42 @@ test("removed and config-disabled hooks suppress preview and live delivery", asy
   assert.equal((await preview(true)).items[0]?.reason, "hook-disabled");
   await refresh();
   await assert.rejects(stat(file), { code: "ENOENT" });
-  assert.equal(await open(), undefined);
+  const openedWhileDisabled = await open();
+  assert.equal(openedWhileDisabled?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], file);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+});
+
+test("periodic pruning protects active sessions root claims and fallback conv-state deduplication", async t => {
+  const { open, refresh, sessions, options } = await launchFixture(t);
+  const pluginDir = await ensureAgyHookInstalled(options);
+  const file = (await open())?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+
+  // Claim root and trigger once via fallback conv-state (no artifactDirectoryPath)
+  assert.deepEqual(run(pluginDir, file, { hookEventName: "SessionStart", conversationId: "root" }), {});
+  assert.ok(run(pluginDir, file, { ...prompt, conversationId: "root" }).injectSteps);
+  assert.deepEqual(run(pluginDir, file, { ...prompt, conversationId: "root" }), {});
+
+  // Simulate 15 days passing on disk while session remains in ActiveSessions
+  await utimes(file, 1, 1);
+  await utimes(file + ".root.json", 1, 1);
+  const convStateDir = path.join(path.dirname(file), "conv-state");
+  const stem = path.basename(file, ".json");
+  const convFile = path.join(
+    convStateDir,
+    `${stem}-${(await import("node:crypto")).createHash("sha256").update("root").digest("hex").slice(0, 24)}.json`,
+  );
+  await utimes(convFile, 1, 1);
+
+  await pruneStaleSessionBundles(undefined, options, sessions.contexts.keys());
+  assert.ok(await stat(file + ".root.json"));
+  assert.ok(await stat(convFile));
+
+  // Refresh settings to renew bundle timestamp: child still blocked by root claim, and root still deduplicated
+  await refresh();
+  assert.deepEqual(run(pluginDir, file, { hookEventName: "SessionStart", conversationId: "child" }), {});
+  assert.deepEqual(run(pluginDir, file, { ...prompt, conversationId: "child" }), {});
+  assert.deepEqual(run(pluginDir, file, { ...prompt, conversationId: "root" }), {});
 });
 
 test("refresh resolves profiles added after launch", async t => {

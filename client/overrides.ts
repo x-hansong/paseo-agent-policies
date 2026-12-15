@@ -1,7 +1,10 @@
 import {
   POLICY_OVERRIDES_METADATA_KEY,
+  POLICY_RUNTIME_STATE_METADATA_KEY,
   type SessionPolicyOverride,
   type SessionPolicyOverridesMap,
+  type SessionPolicyRuntimeState,
+  sessionPolicyRuntimeStateSchema,
 } from "../shared/contracts.ts";
 import type {
   AgentPoliciesSettings,
@@ -62,6 +65,54 @@ export function hasRuleLocalOverride(
     Object.keys(patch.vars ?? {}).length > 0 ||
     patch.workspacePatterns !== undefined
   );
+}
+
+export function readRuntimeStateFromMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): SessionPolicyRuntimeState | null {
+  if (!metadata) return null;
+  const raw = metadata[POLICY_RUNTIME_STATE_METADATA_KEY];
+  const parsed = sessionPolicyRuntimeStateSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function resolveRunningRuleDelivery(
+  effectiveRule: PolicyRule,
+  runtimeState: SessionPolicyRuntimeState | null,
+  override: SessionPolicyOverride | undefined,
+  currentProvider: string | null,
+  effectiveMasterEnabled: boolean,
+  agyHookReady: boolean,
+): {
+  effectiveOn: boolean;
+  effectiveDelivery: "always" | "on-demand" | null;
+} {
+  if (runtimeState) {
+    if (runtimeState.alwaysIds.includes(effectiveRule.id)) {
+      return { effectiveOn: true, effectiveDelivery: "always" };
+    }
+    if (agyHookReady && runtimeState.onDemandIds.includes(effectiveRule.id)) {
+      return { effectiveOn: true, effectiveDelivery: "on-demand" };
+    }
+    return { effectiveOn: false, effectiveDelivery: null };
+  }
+
+  // Fallback when server runtime metadata is absent (older session opened before upgrade):
+  // do not report workspace-filtered or uninstalled-hook rules as active without server confirmation.
+  if (effectiveRule.scope.workspacePatterns.length > 0 && override !== "enable") {
+    return { effectiveOn: false, effectiveDelivery: null };
+  }
+  const predicted = isRuleEffectiveForComposer(
+    effectiveRule,
+    override,
+    currentProvider,
+    effectiveMasterEnabled,
+    agyHookReady,
+  );
+  return {
+    effectiveOn: predicted.effectiveOn,
+    effectiveDelivery: predicted.effectiveDelivery ?? null,
+  };
 }
 
 export function readOverridesFromMetadata(
@@ -224,5 +275,8 @@ export function summarizeScopeLabel(rule: PolicyRule, allProvidersLabel: string)
     rule.scope.providers.length === 0 || rule.scope.providers.includes("*")
       ? allProvidersLabel
       : rule.scope.providers.join(", ");
+  if (rule.scope.workspacePatterns.length > 0) {
+    return `${prov} [${rule.scope.workspacePatterns.join(", ")}]`;
+  }
   return prov;
 }

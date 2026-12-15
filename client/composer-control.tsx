@@ -25,6 +25,8 @@ import {
   isRuleEffectiveForComposer,
   mergeClientEffectiveSettings,
   readOverridesFromMetadata,
+  readRuntimeStateFromMetadata,
+  resolveRunningRuleDelivery,
   summarizeScopeLabel,
 } from "./overrides";
 
@@ -55,10 +57,11 @@ export function createComposerPoliciesControl(
       queryFn: () => inspectAgyHook({}),
     });
 
-    const agyHookAvailable = agyHookQuery.data
+    const agyHookAvailableForDraft = agyHookQuery.data
       ? agyHookQuery.data.enabledInAgyConfig &&
         (agyHookQuery.data.installed || agyHookQuery.data.autoInstallEffective)
       : localQuery.data?.overrides.agyHookAutoInstall !== false;
+    const agyHookReadyNow = agyHookQuery.data ? agyHookQuery.data.ready : false;
 
     const sharedSettings =
       settingsState.status === "ready"
@@ -75,6 +78,10 @@ export function createComposerPoliciesControl(
       () => readOverridesFromMetadata(composer.agent.metadata),
       [composer.agent.metadata],
     );
+    const runtimeState = useMemo(
+      () => readRuntimeStateFromMetadata(composer.agent.metadata),
+      [composer.agent.metadata],
+    );
     const attachedIds = useMemo(
       () =>
         new Set(
@@ -88,24 +95,36 @@ export function createComposerPoliciesControl(
     const sessionActiveCount = useMemo(() => {
       let count = 0;
       for (const rule of settings.policies) {
-        const { effectiveOn } = isRuleEffectiveForComposer(
-          rule,
-          overrides[rule.id],
-          composer.agent.provider,
-          settings.enabled,
-          agyHookAvailable,
-        );
+        const effectiveOn = isRunningAgent
+          ? resolveRunningRuleDelivery(
+              rule,
+              runtimeState,
+              overrides[rule.id],
+              composer.agent.provider,
+              settings.enabled,
+              agyHookReadyNow,
+            ).effectiveOn
+          : isRuleEffectiveForComposer(
+              rule,
+              overrides[rule.id],
+              composer.agent.provider,
+              settings.enabled,
+              agyHookAvailableForDraft,
+            ).effectiveOn;
         if (effectiveOn) {
           count += 1;
         }
       }
       return count;
     }, [
+      isRunningAgent,
+      runtimeState,
       settings.policies,
       settings.enabled,
       overrides,
       composer.agent.provider,
-      agyHookAvailable,
+      agyHookReadyNow,
+      agyHookAvailableForDraft,
     ]);
 
     const attachedCount = attachedIds.size;
@@ -135,32 +154,41 @@ export function createComposerPoliciesControl(
       (rule: PolicyRule): PolicyComboItem => {
         const scopeText = summarizeScopeLabel(rule, t("badgeAllProviders"));
         const ov = overrides[rule.id];
-        const { autoOn, effectiveOn, autoDelivery, effectiveDelivery } = isRuleEffectiveForComposer(
-          rule,
-          ov,
-          composer.agent.provider,
-          settings.enabled,
-          agyHookAvailable,
-        );
-
-        const activeGlyph = effectiveDelivery === "on-demand" ? "~ " : "✓ ";
 
         if (isRunningAgent) {
+          const running = resolveRunningRuleDelivery(
+            rule,
+            runtimeState,
+            ov,
+            composer.agent.provider,
+            settings.enabled,
+            agyHookReadyNow,
+          );
+          const runningGlyph = running.effectiveDelivery === "on-demand" ? "~ " : "✓ ";
           const isAttached = attachedIds.has(rule.id);
           return {
             id: `policy:${rule.id}`,
             kind: "policy",
             policyId: rule.id,
-            label: `${isAttached ? "+ " : effectiveOn ? activeGlyph : "○ "}${rule.name}`,
+            label: `${isAttached ? "+ " : running.effectiveOn ? runningGlyph : "○ "}${rule.name}`,
             description: isAttached
               ? t("composerAgentAttachedHint")
-              : effectiveOn
-                ? effectiveDelivery === "on-demand"
+              : running.effectiveOn
+                ? running.effectiveDelivery === "on-demand"
                   ? t("composerAgentAutoOnDemandHint", { scope: scopeText })
                   : t("composerAgentAutoActiveHint", { scope: scopeText })
                 : t("composerAgentAttachHint", { scope: scopeText }),
           };
         }
+
+        const { autoOn, effectiveOn, autoDelivery, effectiveDelivery } = isRuleEffectiveForComposer(
+          rule,
+          ov,
+          composer.agent.provider,
+          settings.enabled,
+          agyHookAvailableForDraft,
+        );
+        const activeGlyph = effectiveDelivery === "on-demand" ? "~ " : "✓ ";
 
         const description =
           ov === "enable"
@@ -183,11 +211,13 @@ export function createComposerPoliciesControl(
       },
       [
         isRunningAgent,
+        runtimeState,
         attachedIds,
         overrides,
         settings.enabled,
         composer.agent.provider,
-        agyHookAvailable,
+        agyHookReadyNow,
+        agyHookAvailableForDraft,
         t,
       ],
     );
@@ -275,7 +305,7 @@ export function createComposerPoliciesControl(
           overrides[rule.id],
           composer.agent.provider,
           settings.enabled,
-          agyHookAvailable,
+          agyHookAvailableForDraft,
         );
         const nextMap = { ...overrides };
         if (nextDisposition === null) {
@@ -293,7 +323,7 @@ export function createComposerPoliciesControl(
         composer,
         settings.policies,
         settings.enabled,
-        agyHookAvailable,
+        agyHookAvailableForDraft,
         isRunningAgent,
         attachedIds,
         renderAttachment,

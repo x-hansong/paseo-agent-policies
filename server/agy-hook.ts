@@ -109,6 +109,7 @@ function run(sessionFile, payload) {
   const stateFile = artifactDirectoryPath
     ? path.join(artifactDirectoryPath, "scratch", ".paseo-agent-policies-state.json")
     : path.join(path.dirname(sessionFile), "conv-state",
+        path.basename(sessionFile, ".json") + "-" +
         createHash("sha256").update(conversationId).digest("hex").slice(0, 24) + ".json");
   const state = fs.existsSync(stateFile) ? read(stateFile) : null;
   const current = state?.conversationId === conversationId ? state : null;
@@ -267,27 +268,63 @@ export async function writeSessionOnDemandBundle(
 export async function removeSessionOnDemandBundle(agentId: string, options: AgyHookOptions & { keepRootClaim?: boolean } = {}) {
   const file = resolveSessionBundlePath(agentId, options);
   await rm(file, { force: true });
-  if (!options.keepRootClaim) await rm(`${file}.root.json`, { force: true });
-}
-
-export async function pruneStaleSessionBundles(maxAgeMs = 14 * 86400000, options: AgyHookOptions = {}) {
-  const { sessions } = paths(options);
-  const cutoff = Date.now() - maxAgeMs;
-  for (const dir of [sessions, path.join(sessions, "conv-state")]) {
-    for (const name of await readdir(dir).catch(() => [])) {
-      if (!/^[a-f0-9]+\.json(?:\.root\.json)?$/.test(name)) continue;
-      const file = path.join(dir, name);
-      const info = await stat(file).catch(() => null);
-      if (!info?.isFile() || info.mtimeMs >= cutoff) continue;
-      if (name.endsWith(".root.json")) {
-        // Claims can outlive temporarily disabled bundles. Never expire a live bundle's claim.
-        const bundle = file.slice(0, -".root.json".length);
-        if (await stat(bundle).catch(() => null)) continue;
-        await rm(file, { force: true });
-      } else {
-        await rm(file, { force: true });
-        if (dir === sessions) await rm(`${file}.root.json`, { force: true });
+  if (!options.keepRootClaim) {
+    await rm(`${file}.root.json`, { force: true });
+    const stem = path.basename(file, ".json");
+    const convDir = path.join(path.dirname(file), "conv-state");
+    for (const name of await readdir(convDir).catch(() => [])) {
+      if (name.startsWith(`${stem}-`) && name.endsWith(".json")) {
+        await rm(path.join(convDir, name), { force: true });
       }
     }
+  }
+}
+
+export async function pruneStaleSessionBundles(
+  maxAgeMs = 14 * 86400000,
+  options: AgyHookOptions = {},
+  activeAgentIds: Iterable<string> = [],
+) {
+  const { sessions } = paths(options);
+  const cutoff = Date.now() - maxAgeMs;
+  const protectedStems = new Set(
+    Array.from(activeAgentIds, (id) => createHash("sha256").update(id).digest("hex")),
+  );
+
+  for (const name of await readdir(sessions).catch(() => [])) {
+    if (!/^[a-f0-9]+\.json(?:\.root\.json)?$/.test(name)) continue;
+    const stem = name.endsWith(".json.root.json")
+      ? name.slice(0, -".json.root.json".length)
+      : name.slice(0, -".json".length);
+    if (protectedStems.has(stem)) continue;
+
+    const file = path.join(sessions, name);
+    const info = await stat(file).catch(() => null);
+    if (!info?.isFile() || info.mtimeMs >= cutoff) continue;
+    if (name.endsWith(".root.json")) {
+      const bundle = file.slice(0, -".root.json".length);
+      if (await stat(bundle).catch(() => null)) continue;
+      await rm(file, { force: true });
+    } else {
+      await rm(file, { force: true });
+      await rm(`${file}.root.json`, { force: true });
+    }
+  }
+
+  const convDir = path.join(sessions, "conv-state");
+  for (const name of await readdir(convDir).catch(() => [])) {
+    const match = /^(?:([a-f0-9]+)-)?[a-f0-9]+\.json$/.exec(name);
+    if (!match) continue;
+    const stem = match[1];
+    if (stem) {
+      if (protectedStems.has(stem)) continue;
+      const hasBundle = await stat(path.join(sessions, `${stem}.json`)).catch(() => null);
+      const hasClaim = await stat(path.join(sessions, `${stem}.json.root.json`)).catch(() => null);
+      if (hasBundle || hasClaim) continue;
+    }
+    const file = path.join(convDir, name);
+    const info = await stat(file).catch(() => null);
+    if (!info?.isFile() || info.mtimeMs >= cutoff) continue;
+    await rm(file, { force: true });
   }
 }

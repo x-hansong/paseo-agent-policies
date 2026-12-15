@@ -43,7 +43,9 @@ export default function contribute(server: PluginServerContext) {
     return result;
   }
 
-  const prune = () => { void enqueue(() => pruneStaleSessionBundles()); };
+  const prune = () => {
+    void enqueue(() => pruneStaleSessionBundles(undefined, undefined, sessions.contexts.keys()));
+  };
   prune();
   const pruneTimer = setInterval(prune, 12 * 3600 * 1000);
   pruneTimer.unref?.();

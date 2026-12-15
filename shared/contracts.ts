@@ -34,6 +34,15 @@ export const syncAgyHookRpc = defineRpc({
 /** Stored on `agent.metadata[POLICY_OVERRIDES_METADATA_KEY]` as `Record<policyId, "enable" | "disable">`. */
 export const POLICY_OVERRIDES_METADATA_KEY = "paseo-agent-policies.overrides";
 
+/** Server-recorded effective delivery state on `agent.metadata[POLICY_RUNTIME_STATE_METADATA_KEY]`. */
+export const POLICY_RUNTIME_STATE_METADATA_KEY = "paseo-agent-policies.runtime-state";
+
+export const sessionPolicyRuntimeStateSchema = z.object({
+  alwaysIds: z.array(z.string()),
+  onDemandIds: z.array(z.string()),
+});
+export type SessionPolicyRuntimeState = z.output<typeof sessionPolicyRuntimeStateSchema>;
+
 /** Paseo built-in label marking delegated child subagents. */
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
