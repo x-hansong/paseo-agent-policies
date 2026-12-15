@@ -85,7 +85,9 @@ test("default monitor delegation policy matches Antigravity root session and pre
   assert.match(result.injectedPrompt, /create_agent/);
   assert.match(result.injectedPrompt, /end_turn/);
   assert.match(result.injectedPrompt, /50%–70%/);
-  assert.match(result.injectedPrompt, /单条后台脚本\/循环/);
+  assert.match(result.injectedPrompt, /clock\.sleep/);
+  assert.match(result.injectedPrompt, /超过初始 ETA/);
+  assert.match(result.injectedPrompt, /严禁\*\*切后台早退/);
 });
 
 test("root-only guard prevents recursive injection into delegated Paseo subagents", () => {
