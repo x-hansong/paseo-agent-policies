@@ -16,7 +16,7 @@ Composable behavioral policy & prompt injector for Paseo (`>=0.18.0`), supportin
    - **New / Draft session**: `Policies` composer control sets per-session overrides (`agent.metadata["paseo-agent-policies.overrides"]`) before Turn 1 opens (including forcing an `on-demand` policy ON from Turn 1 or muting it).
    - **Already-open session**: `Policies` composer control displays startup-injected and armed on-demand policies alongside turn attachments (and lets you attach/detach any rendered policy via the control, `+ → Agent policy`, or `/policies <policy-id>`).
 5. **Conflict-free Multi-Host Sync + Local Overrides** — stores shared policies in `$PASEO_HOME/plugin-settings/paseo-agent-policies/` (automatically synced by `paseo-fleet-sync`), per-machine overrides (host-specific Profiles, switches, variables, workspace filters, hook auto-install opt-out) in `~/.config/paseo/agent-policies.local.json`, and ephemeral per-session on-demand bundles plus `.meta.json` session descriptors in `~/.cache/paseo-agent-policies/sessions/` so live policy edits refresh open sessions even across plugin reloads (`Session Composer Override > Local Host Override > Shared Baseline`).
-6. **Cross-platform Policy Studio & Live Preview** — React Native UI compatible with Paseo Desktop, Web, iOS, and Android.
+6. **Cross-platform Policy Studio, Dependency Hints & Live Preview** — React Native UI compatible with Paseo Desktop, Web, iOS, and Android; automatically checks enabled policies' referenced Antigravity plugins and `~/.agents/skills/` entries on the current host and warns when local dependencies are missing (guiding you to sync them via Fleet Sync).
 
 ## Local Development & Verification
 

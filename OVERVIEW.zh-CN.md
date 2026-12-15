@@ -29,5 +29,5 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
   - **跨机共享基线层**：保存在 Paseo 标准插件设置目录（`$PASEO_HOME/plugin-settings/paseo-agent-policies/`），可直接配合 `paseo-fleet-sync` 在多台主机间自动同步策略模板、注入时机与默认触发规则。
   - **本机专属覆盖层**：保存在同步目录之外的 `~/.config/paseo/agent-policies.local.json`（遵循 `XDG_CONFIG_HOME`）。每台机器可独立覆盖总开关、单条策略开关、`{{profile:<槽位>}}` 绑定、`{{var:<变量>}}`、工作区目录过滤或本机 Hook 自动安装开关，零 Git 冲突。生效优先级为：`单会话 Composer 覆盖 > 本机专属覆盖 > 跨机共享基线`。
   - **按需 Hook 与会话缓存**：伴生 Hook 位于 `~/.gemini/config/plugins/paseo-agent-policies/`，单会话预渲染 bundle 与 `.meta.json` 活跃会话快照位于 `~/.cache/paseo-agent-policies/sessions/`（遵循 `XDG_CACHE_HOME`），支持插件重载或升级后自动恢复活跃会话跟踪，策略编辑保存时实时热刷新活跃会话 bundle，会话归档或超过 14 天自动清理。
-- **读取范围**：仅在本机 Daemon 内读取 `agentProfiles`、Provider 可用性快照、活跃会话元数据及 `~/.pi/agent/auth.json` 顶层键名存在性（不读取或传输任何密钥值）用于模板预展开与就绪告警，不发起任何外部网络请求。
+- **读取范围**：仅在本机 Daemon 内读取 `agentProfiles`、Provider 可用性快照、活跃会话元数据、`~/.pi/agent/auth.json` 顶层键名存在性（不读取或传输任何密钥值），以及检查 `~/.gemini/config/plugins/` 与 `~/.agents/skills/` 目录存在性以在策略工作台提示缺失依赖（引导通过 Fleet Sync 同步），不发起任何外部网络请求。
 - **已知边界**：`on-demand` 按需 Hook 适用于 Antigravity 系列 Provider（`antigravity`、`better-paseo-antigravity`、`better-paseo-antigravity-custom`）；其他 Provider 如需临时使用按需策略，可在新建会话输入框中将其切为强制开启，或通过 `+` 附件源 / `/policies <策略ID>` 单轮挂载。每个主机最多支持配置 64 条策略。

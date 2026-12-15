@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
@@ -37,6 +37,7 @@ import {
   type ProviderReadinessState,
   type PolicyEvaluationContext,
   evaluatePolicies,
+  extractPolicyDependencies,
   formatPolicyAttachmentItem,
   isAntigravityProvider,
   isDelegatedSubagent,
@@ -528,14 +529,71 @@ export async function handleSyncAgyHook(
   return handleInspectAgyHook({}, localOverridesPath, hookOptions);
 }
 
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function inspectPolicyDependencies(
+  settingsHandle: PoliciesSettingsHandle,
+  localOverridesPath?: string,
+  homeDir = os.homedir(),
+): Promise<NonNullable<RpcOutput<typeof inspectEnvironmentRpc>["policyDependencies"]>> {
+  const effective = await readEffectiveSettings(settingsHandle, localOverridesPath);
+  if (!effective.enabled) return [];
+
+  const results: NonNullable<RpcOutput<typeof inspectEnvironmentRpc>["policyDependencies"]> = [];
+  for (const rule of effective.policies) {
+    if (!rule.enabled) continue;
+    const deps = extractPolicyDependencies(rule);
+    for (const dep of deps) {
+      if (dep.kind === "agy-plugin") {
+        const expectedPath = path.join(homeDir, ".gemini", "config", "plugins", dep.name);
+        const installed = await pathExists(expectedPath);
+        results.push({
+          policyId: rule.id,
+          policyName: rule.name,
+          kind: dep.kind,
+          name: dep.name,
+          installed,
+          expectedPath,
+        });
+      } else {
+        const agentsPath = path.join(homeDir, ".agents", "skills", dep.name);
+        const geminiPath = path.join(homeDir, ".gemini", "config", "skills", dep.name);
+        const installed = (await pathExists(agentsPath)) || (await pathExists(geminiPath));
+        results.push({
+          policyId: rule.id,
+          policyName: rule.name,
+          kind: dep.kind,
+          name: dep.name,
+          installed,
+          expectedPath: agentsPath,
+        });
+      }
+    }
+  }
+  return results;
+}
+
 export async function handleInspectEnvironment(
   input: RpcInput<typeof inspectEnvironmentRpc>,
   context: PluginHandlerContext,
+  settingsHandle?: PoliciesSettingsHandle,
+  localOverridesPath?: string,
+  homeDir?: string,
 ): Promise<RpcOutput<typeof inspectEnvironmentRpc>> {
   const { paseo } = context;
-  const [profiles, providerSnap] = await Promise.all([
+  const [profiles, providerSnap, policyDependencies] = await Promise.all([
     fetchHostProfiles(paseo),
     paseo.providers.snapshot(input.cwd ? { cwd: input.cwd } : {}).catch(() => null),
+    settingsHandle
+      ? inspectPolicyDependencies(settingsHandle, localOverridesPath, homeDir)
+      : Promise.resolve([]),
   ]);
 
   const seenProviders = new Set<string>();
@@ -578,6 +636,7 @@ export async function handleInspectEnvironment(
       notes: p.notes ?? null,
     })),
     providers,
+    policyDependencies,
   };
 }
 

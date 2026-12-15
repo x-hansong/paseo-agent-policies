@@ -81,7 +81,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(inspectEnvironmentRpc, (input, context) => {
     bindPaseo(context.paseo);
-    return handleInspectEnvironment(input, context);
+    return handleInspectEnvironment(input, context, settings);
   });
   server.handle(readLocalOverridesRpc, (input) => handleReadLocalOverrides(input));
   server.handle(writeLocalOverridesRpc, (input, context) =>

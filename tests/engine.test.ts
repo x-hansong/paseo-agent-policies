@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -20,6 +20,7 @@ import {
 import {
   type HostAgentProfile,
   evaluatePolicies,
+  extractPolicyDependencies,
   formatPolicyAttachmentItem,
   isDelegatedSubagent,
   isAntigravityProvider,
@@ -29,7 +30,11 @@ import {
   parseSessionOverrides,
   resolveProfileSlot,
 } from "../server/engine.ts";
-import { handleAgentOpenBefore, handlePreviewPolicies } from "../server/handlers.ts";
+import {
+  handleAgentOpenBefore,
+  handleInspectEnvironment,
+  handlePreviewPolicies,
+} from "../server/handlers.ts";
 import {
   EMPTY_LOCAL_HOST_OVERRIDES,
 } from "../shared/settings.ts";
@@ -752,4 +757,72 @@ test("provider matching supports better-paseo-antigravity-custom, wildcards, and
     resolveRunningRuleDelivery(wsFilteredRule, null, undefined, "better-paseo-antigravity", true, true),
     { effectiveOn: false, effectiveDelivery: null },
   );
+});
+
+test("extractPolicyDependencies and handleInspectEnvironment detect missing and present plugins/skills", async () => {
+  const rule = {
+    ...DEFAULT_PSTACK_ROUTING_POLICY,
+    enabled: true,
+    delivery: {
+      mode: "on-demand" as const,
+      filePatterns: [
+        "*/plugins/pstack/skills/poteto-mode/*",
+        "*/plugins/pstack/skills/arena/*",
+        "*/skills/code-review/*",
+        "!*/skills/ignored-skill/*",
+      ],
+      promptPatterns: [],
+    },
+  };
+
+  assert.deepEqual(extractPolicyDependencies(rule), [
+    { kind: "agy-plugin", name: "pstack" },
+    { kind: "agent-skill", name: "code-review" },
+  ]);
+
+  const tempHome = await mkdtemp(path.join(os.tmpdir(), "paseo-policies-deps-"));
+  try {
+    const mockSettings = {
+      read: async () => ({
+        status: "ready" as const,
+        revision: "rev-1",
+        values: {
+          enabled: true,
+          language: "auto" as const,
+          policies: [rule],
+        },
+      }),
+      subscribe: () => () => {},
+    } as unknown as Parameters<typeof handleInspectEnvironment>[2];
+
+    const mockContext = {
+      paseo: {
+        profiles: { list: async () => [] },
+        providers: { snapshot: async () => ({ entries: [] }) },
+      },
+    } as unknown as Parameters<typeof handleInspectEnvironment>[1];
+
+    const missing = await handleInspectEnvironment({}, mockContext, mockSettings, path.join(tempHome, "local.json"), tempHome);
+    assert.deepEqual(
+      missing.policyDependencies?.map((d) => ({ kind: d.kind, name: d.name, installed: d.installed })),
+      [
+        { kind: "agy-plugin", name: "pstack", installed: false },
+        { kind: "agent-skill", name: "code-review", installed: false },
+      ],
+    );
+
+    await mkdir(path.join(tempHome, ".gemini", "config", "plugins", "pstack"), { recursive: true });
+    await mkdir(path.join(tempHome, ".agents", "skills", "code-review"), { recursive: true });
+
+    const present = await handleInspectEnvironment({}, mockContext, mockSettings, path.join(tempHome, "local.json"), tempHome);
+    assert.deepEqual(
+      present.policyDependencies?.map((d) => ({ kind: d.kind, name: d.name, installed: d.installed })),
+      [
+        { kind: "agy-plugin", name: "pstack", installed: true },
+        { kind: "agent-skill", name: "code-review", installed: true },
+      ],
+    );
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
 });

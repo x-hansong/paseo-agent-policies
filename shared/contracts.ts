@@ -77,6 +77,16 @@ export const hostProviderSummarySchema = z.object({
 });
 export type HostProviderSummary = z.output<typeof hostProviderSummarySchema>;
 
+export const policyDependencyCheckSchema = z.object({
+  policyId: z.string(),
+  policyName: z.string(),
+  kind: z.enum(["agy-plugin", "agent-skill"]),
+  name: z.string(),
+  installed: z.boolean(),
+  expectedPath: z.string(),
+});
+export type PolicyDependencyCheck = z.output<typeof policyDependencyCheckSchema>;
+
 export const inspectEnvironmentRpc = defineRpc({
   name: "policies.inspect-environment",
   input: z.object({
@@ -85,6 +95,7 @@ export const inspectEnvironmentRpc = defineRpc({
   output: z.object({
     profiles: z.array(hostProfileSummarySchema),
     providers: z.array(hostProviderSummarySchema),
+    policyDependencies: z.array(policyDependencyCheckSchema).optional(),
   }),
 });
 

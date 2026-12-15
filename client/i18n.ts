@@ -77,6 +77,8 @@ export const EN_MESSAGES = {
   agyHookInstalledToast: "Installed Antigravity hook on {{host}}",
   agyHookRemovedToast: "Removed Antigravity hook on {{host}}",
   agyHookSyncFailedToast: "Failed to update Antigravity hook",
+  missingDepsBannerTitle: "Missing local plugins or skills referenced by enabled policies ({{count}})",
+  missingDepsBannerHint: "Sync agent tooling via Fleet Sync on {{host}} to install: {{items}}",
 
   sectionPolicies: "Behavioral Policies ({{count}})",
   sectionPoliciesHint:
@@ -271,6 +273,8 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   agyHookInstalledToast: "已在 {{host}} 安装 Antigravity 按需 Hook",
   agyHookRemovedToast: "已移除 {{host}} 上的 Antigravity Hook",
   agyHookSyncFailedToast: "更新 Antigravity Hook 失败",
+  missingDepsBannerTitle: "启用策略引用的本机插件或技能缺失（{{count}} 项）",
+  missingDepsBannerHint: "请在 {{host}} 通过 Fleet Sync 同步本机 Agent 工具链以自动补齐：{{items}}",
 
   sectionPolicies: "行为策略列表（{{count}}）",
   sectionPoliciesHint:

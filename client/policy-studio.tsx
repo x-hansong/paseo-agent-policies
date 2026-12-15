@@ -210,6 +210,9 @@ function PolicyStudioInner({
       void queryClient.invalidateQueries({
         queryKey: ["paseo-agent-policies", "local-overrides"],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "env"],
+      });
     },
     onError: () => {
       toast.error(t("saveFailed"));
@@ -225,6 +228,9 @@ function PolicyStudioInner({
       });
       void queryClient.invalidateQueries({
         queryKey: ["paseo-agent-policies", "local-overrides"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-agent-policies", "env"],
       });
       void queryClient.invalidateQueries({
         queryKey: ["paseo-agent-policies", "preview"],
@@ -243,6 +249,17 @@ function PolicyStudioInner({
 
   const hostProfiles = envQuery.data?.profiles ?? [];
   const hostProviders = envQuery.data?.providers ?? [];
+  const missingDependencies = useMemo(() => {
+    const raw = envQuery.data?.policyDependencies ?? [];
+    const seen = new Set<string>();
+    return raw.filter((dep) => {
+      if (dep.installed) return false;
+      const key = `${dep.kind}:${dep.name}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [envQuery.data?.policyDependencies]);
 
   const readyRevision = settingsState.status === "ready" ? settingsState.revision : "";
   const localCacheKey = JSON.stringify(localOverrides);
@@ -374,6 +391,9 @@ function PolicyStudioInner({
       toast.error(t("saveFailed"));
       return false;
     }
+    void queryClient.invalidateQueries({
+      queryKey: ["paseo-agent-policies", "env"],
+    });
     if (!silent) {
       toast.show(t("savedToast"), { variant: "success" });
     }
@@ -845,6 +865,28 @@ function PolicyStudioInner({
                   ) : null}
                 </View>
               </View>
+            </View>
+          ) : null}
+
+          {missingDependencies.length > 0 ? (
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+                gap: 4,
+              }}
+            >
+              <Text style={{ color: colors.statusWarning, fontSize: 13, fontWeight: "600" }}>
+                {t("missingDepsBannerTitle", { count: missingDependencies.length })}
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {t("missingDepsBannerHint", {
+                  host: hostDisplayName,
+                  items: missingDependencies.map((d) => `${d.name} (${d.expectedPath})`).join(", "),
+                })}
+              </Text>
             </View>
           ) : null}
 

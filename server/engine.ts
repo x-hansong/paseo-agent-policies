@@ -582,6 +582,46 @@ export function evaluatePolicies(
   };
 }
 
+export interface ExtractedPolicyDependency {
+  kind: "agy-plugin" | "agent-skill";
+  name: string;
+}
+
+const VALID_DEP_SLUG = /^[a-z0-9][a-z0-9._-]*$/i;
+
+export function extractPolicyDependencies(rule: PolicyRule): ExtractedPolicyDependency[] {
+  const seen = new Set<string>();
+  const deps: ExtractedPolicyDependency[] = [];
+
+  for (const rawPattern of rule.delivery?.filePatterns ?? []) {
+    const pattern = rawPattern.trim().replace(/\\/g, "/");
+    if (!pattern || pattern.startsWith("!")) continue;
+
+    const pluginMatch = /(?:^|\/)plugins\/([^/*?]+)(?:\/|$)/.exec(pattern);
+    if (pluginMatch?.[1] && VALID_DEP_SLUG.test(pluginMatch[1])) {
+      const name = pluginMatch[1];
+      const key = `agy-plugin:${name}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        deps.push({ kind: "agy-plugin", name });
+      }
+      continue;
+    }
+
+    const skillMatch = /(?:^|\/)skills\/([^/*?]+)(?:\/|$)/.exec(pattern);
+    if (skillMatch?.[1] && VALID_DEP_SLUG.test(skillMatch[1])) {
+      const name = skillMatch[1];
+      const key = `agent-skill:${name}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        deps.push({ kind: "agent-skill", name });
+      }
+    }
+  }
+
+  return deps;
+}
+
 export function formatPolicyAttachmentItem(
   policy: PolicyRule,
   context: PolicyEvaluationContext,
