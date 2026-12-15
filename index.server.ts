@@ -12,6 +12,7 @@ import {
 import { agentPoliciesSettings } from "./shared/settings";
 import {
   ActiveSessions,
+  ensureHydrated,
   refreshActiveSessionBundles,
   handleInspectAgyHook,
   handleSyncAgyHook,
@@ -44,7 +45,10 @@ export default function contribute(server: PluginServerContext) {
   }
 
   const prune = () => {
-    void enqueue(() => pruneStaleSessionBundles(undefined, undefined, sessions.contexts.keys()));
+    void enqueue(async () => {
+      await ensureHydrated(sessions);
+      await pruneStaleSessionBundles(undefined, undefined, sessions.protectedAgentIds());
+    });
   };
   prune();
   const pruneTimer = setInterval(prune, 12 * 3600 * 1000);
@@ -57,7 +61,8 @@ export default function contribute(server: PluginServerContext) {
     enqueue(() => refreshActiveSessionBundles(sessions, settings)),
   );
   server.handle(inspectAgyHookRpc, input => handleInspectAgyHook(input));
-  server.handle(syncAgyHookRpc, input => enqueue(async () => {
+  server.handle(syncAgyHookRpc, (input, context) => enqueue(async () => {
+    sessions.paseo = context.paseo;
     const status = await handleSyncAgyHook(input);
     await refreshActiveSessionBundles(sessions, settings);
     return status;
@@ -68,8 +73,11 @@ export default function contribute(server: PluginServerContext) {
     return handleInspectEnvironment(input, context);
   });
   server.handle(readLocalOverridesRpc, (input) => handleReadLocalOverrides(input));
-  server.handle(writeLocalOverridesRpc, input =>
-    enqueue(() => handleWriteLocalOverrides(input, undefined, undefined, sessions, settings)),
+  server.handle(writeLocalOverridesRpc, (input, context) =>
+    enqueue(() => {
+      sessions.paseo = context.paseo;
+      return handleWriteLocalOverrides(input, undefined, undefined, sessions, settings);
+    }),
   );
   server.handle(previewPoliciesRpc, (input, context) => {
     sessions.paseo = context.paseo;
@@ -88,6 +96,7 @@ export default function contribute(server: PluginServerContext) {
   const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) =>
     enqueue(async () => {
       sessions.contexts.delete(agent.id);
+      sessions.legacyAgentIds.delete(agent.id);
       await removeSessionOnDemandBundle(agent.id);
     }),
   );

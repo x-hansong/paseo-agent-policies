@@ -27,6 +27,7 @@ import {
   matchesWorkspacePatterns,
   mergeSettingsWithLocalOverrides,
   parseSessionOverrides,
+  resolveProfileSlot,
 } from "../server/engine.ts";
 import { handleAgentOpenBefore, handlePreviewPolicies } from "../server/handlers.ts";
 import {
@@ -154,6 +155,25 @@ test("provider scoping skips non-Antigravity providers unless overridden per ses
   );
   assert.equal(forcedEval.matchedCount, 1);
   assert.equal(forcedEval.items[0]?.reason, "forced-on");
+});
+
+test("create_agent template embeds structured settings and prioritizes specific readiness warnings", () => {
+  const profile = { ...SAMPLE_PROFILES[1]!, provider: "Pi", model: "Vendor/Model" };
+  const slot = resolveProfileSlot({ id: profile.id, name: profile.name }, "backend", [profile], {
+    "pi/vendor/model": { status: "unready", reason: "model offline" },
+    "pi/vendor": { status: "unready", reason: "vendor offline" },
+    pi: { status: "unready", reason: "base offline" },
+  });
+  const json = /参数模板：`(.+)`/.exec(slot.renderedText)?.[1];
+  assert.ok(json);
+  const call = JSON.parse(json);
+  assert.equal(typeof call.settings, "object");
+  assert.equal(call.settings.features.fast_mode, true);
+  assert.equal(call.title, "<简短任务标题>");
+  assert.equal(call.provider, "Pi/Vendor/Model");
+  assert.equal(call.notifyOnFinish, true);
+  assert.match(slot.renderedText, /model offline/);
+  assert.doesNotMatch(slot.renderedText, /vendor offline|base offline/);
 });
 
 test("server-side Profile resolution supports exact ID and cross-host Fleet Sync name fallback", () => {

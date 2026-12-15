@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   PluginHandlerContext,
@@ -8,6 +11,7 @@ import type {
 import {
   AGY_SESSION_BUNDLE_ENV_VAR,
   POLICY_RUNTIME_STATE_METADATA_KEY,
+  sessionPolicyRuntimeStateSchema,
 } from "../shared/contracts.ts";
 import type {
   AgyHookStatus,
@@ -28,6 +32,8 @@ import {
 } from "../shared/settings.ts";
 import {
   type HostAgentProfile,
+  type ProviderReadinessMap,
+  type ProviderReadinessState,
   type PolicyEvaluationContext,
   evaluatePolicies,
   formatPolicyAttachmentItem,
@@ -38,6 +44,8 @@ import {
 } from "./engine.ts";
 import {
   type AgyHookOptions,
+  readPersistedSessionMetas,
+  writeSessionMeta,
   ensureAgyHookInstalled,
   inspectAgyHookStatus,
   removeAgyHookInstalled,
@@ -105,6 +113,48 @@ export async function fetchHostProfiles(
   }
 }
 
+export async function inspectHostProviderReadiness(
+  paseo: PluginHandlerContext["paseo"],
+  profiles: readonly HostAgentProfile[],
+  options?: { cwd?: string; piAgentDir?: string },
+): Promise<ProviderReadinessMap> {
+  const snapshot = await paseo.providers?.snapshot?.(options?.cwd ? { cwd: options.cwd } : {})
+    .catch(() => null) ?? null;
+  const states: Record<string, ProviderReadinessState> = {};
+  for (const entry of snapshot?.entries ?? []) {
+    const enabled: unknown = entry.enabled;
+    if (enabled === false || String(enabled).toLowerCase() === "disabled" ||
+        String(entry.status ?? "").trim().toLowerCase() === "unavailable") {
+      states[entry.provider.trim().toLowerCase()] = {
+        status: "unready",
+        reason: `Provider "${entry.provider}" 当前未启用或不可用（status: ${entry.status}）`,
+      };
+    }
+  }
+  if (states.pi || (options?.piAgentDir === undefined && snapshot === null)) return states;
+  const vendors = new Set<string>();
+  for (const profile of profiles) {
+    if (profile.provider.trim().toLowerCase() !== "pi") continue;
+    const match = /^([^/]+)\/(.+)$/.exec(profile.model?.trim() ?? "");
+    if (match) vendors.add(match[1]!.trim());
+  }
+  if (!vendors.size) return states;
+
+  const dir = options?.piAgentDir ?? (process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"));
+  const auth = await readFile(path.join(dir, "auth.json"), "utf8")
+    .then((raw): unknown => JSON.parse(raw))
+    .catch(() => null);
+  for (const vendor of vendors) {
+    if (auth && typeof auth === "object" && !Array.isArray(auth) &&
+        Object.hasOwn(auth, vendor) && (auth as Record<string, unknown>)[vendor]) continue;
+    states["pi/" + vendor.toLowerCase()] = {
+      status: "unready",
+      reason: `当前主机 Pi 尚未登录 "${vendor}"（缺少 auth.json 凭据）`,
+    };
+  }
+  return states;
+}
+
 function isAgyHookAvailableForHost(status: AgyHookStatus) {
   return status.enabledInAgyConfig && (status.installed || status.autoInstallEffective);
 }
@@ -144,6 +194,14 @@ function publishRuntimeMetadata(
 
 export class ActiveSessions {
   paseo?: PluginHandlerContext["paseo"];
+  hydrated = false;
+  hydration?: Promise<void>;
+  legacyAgentIds = new Set<string>();
+
+  protectedAgentIds(): Iterable<string> {
+    return new Set([...this.contexts.keys(), ...this.legacyAgentIds]);
+  }
+
   contexts = new Map<string, TrackedActiveSession>();
   profiles: HostAgentProfile[] = [];
 
@@ -170,12 +228,67 @@ export class ActiveSessions {
   }
 }
 
+export async function ensureHydrated(sessions: ActiveSessions, hookOptions?: AgyHookOptions) {
+  if (sessions.hydrated) return;
+  sessions.hydration ??= readPersistedSessionMetas(hookOptions).then(({ metas, legacyBundleAgentIds }) => {
+    const live = sessions.contexts;
+    sessions.contexts = new Map();
+    for (const { version, updatedAt, ...session } of metas) {
+      if (!live.has(session.agentId)) sessions.remember(session, sessions.profiles, session);
+    }
+    for (const session of live.values()) sessions.remember(session, sessions.profiles, session);
+    for (const id of legacyBundleAgentIds) {
+      if (!sessions.contexts.has(id)) sessions.legacyAgentIds.add(id);
+    }
+    sessions.hydrated = true;
+  });
+  await sessions.hydration;
+}
+
+async function trackSession(
+  sessions: ActiveSessions,
+  session: TrackedActiveSession,
+  profiles: HostAgentProfile[],
+  hookOptions?: AgyHookOptions,
+) {
+  const evictedId = sessions.remember(session, profiles, session);
+  sessions.legacyAgentIds.delete(session.agentId);
+  if (evictedId !== undefined) {
+    await removeSessionOnDemandBundle(evictedId, { ...hookOptions, keepRootClaim: true, removeMeta: true });
+  }
+  await writeSessionMeta({ ...session, version: 1, updatedAt: Date.now() }, hookOptions);
+}
+
+async function upgradeLegacySessions(sessions: ActiveSessions, hookOptions?: AgyHookOptions) {
+  if (!sessions.legacyAgentIds.size || !sessions.paseo?.agents?.list) return;
+  const options = { includeArchived: false, includeBackground: true, limit: 100 };
+  const result = await sessions.paseo.agents.list(options).catch(() => null);
+  for (const { agent } of result?.entries ?? []) {
+    if (!sessions.legacyAgentIds.has(agent.id) || agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
+    const runtime = sessionPolicyRuntimeStateSchema.pick({ alwaysIds: true }).safeParse(
+      agent.metadata?.[POLICY_RUNTIME_STATE_METADATA_KEY],
+    );
+    await trackSession(sessions, {
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? null,
+      provider: agent.provider,
+      cwd: agent.cwd,
+      isSubagent: isDelegatedSubagent(agent.labels),
+      overrides: parseSessionOverrides(agent.metadata),
+      hookLoadedAtOpen: true,
+      startupAlwaysIds: runtime.data?.alwaysIds ?? [],
+    }, sessions.profiles, hookOptions);
+  }
+}
+
 export async function refreshActiveSessionBundles(
   sessions: ActiveSessions,
   settingsHandle: PoliciesSettingsHandle,
   localOverridesPath?: string,
   hookOptions?: AgyHookOptions,
 ) {
+  await ensureHydrated(sessions, hookOptions);
+  await upgradeLegacySessions(sessions, hookOptions);
   if (!sessions.contexts.size) return;
   const [shared, { overrides }] = await Promise.all([
     readPoliciesSettings(settingsHandle),
@@ -184,9 +297,17 @@ export async function refreshActiveSessionBundles(
   const effective = mergeSettingsWithLocalOverrides(shared, overrides);
   const status = await inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
   if (sessions.paseo) sessions.profiles = await fetchHostProfiles(sessions.paseo);
+  const probes = new Map<string, Promise<ProviderReadinessMap>>();
   await Promise.all(Array.from(sessions.contexts.values(), async session => {
+    if (sessions.paseo && !probes.has(session.cwd)) {
+      probes.set(session.cwd, inspectHostProviderReadiness(sessions.paseo, sessions.profiles, {
+        cwd: session.cwd, piAgentDir: hookOptions?.piAgentDir,
+      }));
+    }
+    const readiness = await probes.get(session.cwd);
+    await writeSessionMeta({ ...session, version: 1, updatedAt: Date.now() }, hookOptions);
     const agyHookAvailable = session.hookLoadedAtOpen && status.ready;
-    const { onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, sessions.profiles);
+    const { onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, sessions.profiles, readiness);
     if (onDemandRules.length) {
       await writeSessionOnDemandBundle(session.agentId, onDemandRules, hookOptions);
     } else {
@@ -250,7 +371,10 @@ export async function handleAgentOpenBefore(
       logSetupError(err);
     }
   }
-  const evaluation = evaluatePolicies(effective, { ...session, agyHookAvailable }, profiles);
+  const readiness = await inspectHostProviderReadiness(context.paseo, profiles, {
+    cwd: request.cwd, piAgentDir: hookOptions?.piAgentDir,
+  });
+  const evaluation = evaluatePolicies(effective, { ...session, agyHookAvailable }, profiles, readiness);
   const { injectedPrompt, onDemandRules } = evaluation;
   const startupAlwaysIds = evaluation.items
     .filter((item: PolicyEvaluationItem) => item.matched && item.effectiveDelivery === "always")
@@ -260,19 +384,16 @@ export async function handleAgentOpenBefore(
   if (isAgy && !hookSetupFailed) {
     bundlePath = resolveSessionBundlePath(request.agentId, hookOptions);
     try {
-      const evictedId = sessions?.remember(session, profiles, {
-        hookLoadedAtOpen,
-        startupAlwaysIds,
-      });
-      if (evictedId !== undefined) {
-        await removeSessionOnDemandBundle(evictedId, { ...hookOptions, keepRootClaim: true });
+      if (sessions) {
+        await ensureHydrated(sessions, hookOptions);
+        await trackSession(sessions, { ...session, hookLoadedAtOpen, startupAlwaysIds }, profiles, hookOptions);
       }
       const resetRootClaim = request.reason === "create";
       if (onDemandRules.length && hookLoadedAtOpen) {
         await writeSessionOnDemandBundle(request.agentId, onDemandRules, { ...hookOptions, resetRootClaim });
         activeOnDemandIds = onDemandRules.map((r) => r.id);
       } else {
-        await removeSessionOnDemandBundle(request.agentId, { ...hookOptions, keepRootClaim: !resetRootClaim });
+        await removeSessionOnDemandBundle(request.agentId, { ...hookOptions, keepRootClaim: !resetRootClaim, removeMeta: false });
       }
     } catch (err) {
       logSetupError(err);
@@ -431,6 +552,9 @@ export async function handlePreviewPolicies(
       overrides: input.overrides,
     },
     profiles,
+    input.ignoreLocalOverrides ? {} : await inspectHostProviderReadiness(context.paseo, profiles, {
+      cwd: input.cwd, piAgentDir: hookOptions?.piAgentDir,
+    }),
   );
   return preview;
 }
@@ -446,6 +570,7 @@ export async function handleSearchPolicyAttachments(
     fetchHostProfiles(context.paseo),
   ]);
 
+  const readiness = await inspectHostProviderReadiness(context.paseo, profiles);
   const query = input.query.trim().toLowerCase();
   const terms = query ? query.split(/\s+/).filter(Boolean) : [];
 
@@ -481,7 +606,7 @@ export async function handleSearchPolicyAttachments(
 
   return {
     items: matching.slice(0, 50).map((policy) =>
-      formatPolicyAttachmentItem(policy, evalContext, profiles),
+      formatPolicyAttachmentItem(policy, evalContext, profiles, readiness),
     ),
   };
 }
@@ -514,6 +639,7 @@ export async function handleRenderPolicyAttachment(
       isSubagent: false,
     },
     profiles,
+    await inspectHostProviderReadiness(context.paseo, profiles, { cwd: input.cwd }),
   );
 
   return { item };

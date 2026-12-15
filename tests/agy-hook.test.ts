@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -16,12 +16,15 @@ import {
   removeAgyHookInstalled,
   removeSessionOnDemandBundle,
   resolveSessionBundlePath,
+  resolveSessionMetaPath,
+  readPersistedSessionMetas,
   writeSessionOnDemandBundle,
 } from "../server/agy-hook.ts";
 import { evaluatePolicies, type OnDemandCompiledRule } from "../server/engine.ts";
 import {
   ActiveSessions,
   handleAgentOpenBefore,
+  inspectHostProviderReadiness,
   handlePreviewPolicies,
   handleSyncAgyHook,
   handleWriteLocalOverrides,
@@ -34,7 +37,7 @@ async function fixture(t: TestContext) {
   return {
     root,
     local: path.join(root, "local.json"),
-    options: { geminiConfigDir: path.join(root, "config"), cacheBaseDir: path.join(root, "cache") },
+    options: { piAgentDir: root, geminiConfigDir: path.join(root, "config"), cacheBaseDir: path.join(root, "cache") },
   };
 }
 
@@ -88,7 +91,7 @@ test("companion installs idempotently, validates strictly and removes cleanly", 
   const dir = await ensureAgyHookInstalled(options);
   assert.deepEqual(await inspectAgyHookStatus(options), {
     enabledInAgyConfig: true, ready: true,
-    pluginDir: dir, installed: true, version: "0.4.0", autoInstallEffective: true, geminiConfigExists: true,
+    pluginDir: dir, installed: true, version: "0.5.0", autoInstallEffective: true, geminiConfigExists: true,
   });
   const files = ["plugin.json", "hooks.json", "hook.mjs"].map(name => path.join(dir, name));
   for (const file of files) await utimes(file, 1, 1);
@@ -180,6 +183,17 @@ test("expired bundles cannot inject even before the next pruning pass", async t 
   assert.deepEqual(invoke(prompt), injection);
 });
 
+test("plain ASCII prompts respect word and slash-command boundaries", async t => {
+  const { invoke } = await session(t, [{ ...rule, promptPatterns: ["review", "/poteto-mode"], agentRole: "all" }]);
+  const misses = ["preview", "overview", "reviewer", "/Users/apple/poteto-mode", "/poteto-mode-2"];
+  for (const lastUserInput of misses) {
+    assert.deepEqual(invoke({ ...prompt, lastUserInput }), {}, lastUserInput);
+  }
+  for (const [i, lastUserInput] of ["请帮我 review 一下", "code-review", "/poteto-mode 帮我重构"].entries()) {
+    assert.deepEqual(invoke({ ...prompt, lastUserInput }, "hit-" + i), injection, lastUserInput);
+  }
+});
+
 test("path exclusions, regex prompts and stale pending rules", async t => {
   const custom = { ...rule, filePatterns: ["/src", "!*/skip/?ile.md"], promptPatterns: ["/[/", "/^hello/i"] };
   const { invoke, options, file } = await session(t, [custom]);
@@ -220,8 +234,85 @@ async function launchFixture(t: TestContext) {
     ...context, overrides: {}, ignoreLocalOverrides,
   }, hook, handle, local, options);
   const refresh = () => refreshActiveSessionBundles(sessions, handle, local, options);
-  return { options, local, sessions, values, handle, agentProfiles, open, preview, refresh };
+  return { options, local, sessions, values, handle, agentProfiles, hook, open, preview, refresh };
 }
+
+test("preview and launch warn about unavailable providers and missing Pi credentials", async t => {
+  const { hook, open, preview, options, agentProfiles, values } = await launchFixture(t);
+  values.policies[0]!.bindings.profiles.backend = { id: "123", name: "backend" };
+  const entry = { provider: "Codex", enabled: "enabled", status: "unavailable" };
+  Object.assign(hook.paseo, { providers: { snapshot: async () => ({ entries: [entry] }) } });
+  assert.match((await preview()).onDemandPrompt!, /前置不可用告警.*unavailable/);
+  assert.doesNotMatch((await preview(true)).onDemandPrompt!, /前置不可用告警/);
+  entry.status = "configured";
+  entry.enabled = "disabled";
+  assert.equal((await inspectHostProviderReadiness(hook.paseo, agentProfiles)).codex?.status, "unready");
+  const file = (await open())?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  assert.match(await readFile(file, "utf8"), /前置不可用告警/);
+
+  Object.assign(agentProfiles[0]!, { provider: "pi", model: "openai-codex/astra" });
+  const auth = path.join(options.piAgentDir, "auth.json");
+  await writeFile(auth, "{}");
+  assert.match((await preview()).onDemandPrompt!, /前置不可用告警.*尚未登录 "openai-codex"/);
+  await open();
+  assert.match(await readFile(file, "utf8"), /前置不可用告警.*尚未登录/);
+  await writeFile(auth, JSON.stringify({ "openai-codex": { access: "stub" } }));
+  assert.doesNotMatch((await preview()).onDemandPrompt!, /前置不可用告警|stub/);
+  await open();
+  assert.doesNotMatch(await readFile(file, "utf8"), /前置不可用告警|stub/);
+});
+
+test("reload recovers a session even while its bundle is disabled and protects its claim", async t => {
+  const { open, handle, local, options, values, hook } = await launchFixture(t);
+  const file = (await open())?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  const meta = resolveSessionMetaPath("agent", options);
+  if (process.platform !== "win32") assert.equal((await stat(meta)).mode & 0o777, 0o600);
+  await writeFile(file + ".root.json", "claim");
+  const recovered = new ActiveSessions();
+  recovered.paseo = hook.paseo;
+  values.policies[0]!.template = "updated after reload";
+  await refreshActiveSessionBundles(recovered, handle, local, options);
+  assert.match(await readFile(file, "utf8"), /updated after reload/);
+  values.enabled = false;
+  await refreshActiveSessionBundles(recovered, handle, local, options);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  await utimes(meta, 1, 1);
+  await utimes(file + ".root.json", 1, 1);
+  await pruneStaleSessionBundles(undefined, options, recovered.protectedAgentIds());
+  assert.equal(await readFile(file + ".root.json", "utf8"), "claim");
+  assert.ok(await stat(meta));
+  values.enabled = true;
+  await refreshActiveSessionBundles(new ActiveSessions(), handle, local, options);
+  assert.match(await readFile(file, "utf8"), /updated after reload/);
+});
+
+test("legacy bundle upgrades from the host agent list and archive removes all state", async t => {
+  const { handle, local, options, hook } = await launchFixture(t);
+  const file = await writeSessionOnDemandBundle("agent", [rule], options);
+  const dir = await ensureAgyHookInstalled(options);
+  assert.ok(run(dir, file, { ...prompt, conversationId: "root" }).injectSteps);
+  const sessions = new ActiveSessions();
+  await refreshActiveSessionBundles(sessions, handle, local, options);
+  assert.deepEqual([...sessions.protectedAgentIds()], ["agent"]);
+  sessions.paseo = hook.paseo;
+  const agent = {
+    id: "agent", provider: "antigravity", cwd: "/", workspaceId: "ws",
+    metadata: { "paseo-agent-policies.runtime-state": { alwaysIds: ["startup"], onDemandIds: [] } },
+  };
+  Object.assign(hook.paseo, { agents: { list: async () => ({ entries: [{ agent }] }) } });
+  await refreshActiveSessionBundles(sessions, handle, local, options);
+  assert.equal(sessions.legacyAgentIds.size, 0);
+  assert.deepEqual((await readPersistedSessionMetas(options)).metas[0]?.startupAlwaysIds, ["startup"]);
+  const convDir = path.join(path.dirname(file), "conv-state");
+  assert.equal((await readdir(convDir)).length, 1);
+  await removeSessionOnDemandBundle("agent", options);
+  for (const target of [file, file + ".root.json", resolveSessionMetaPath("agent", options)]) {
+    await assert.rejects(stat(target), { code: "ENOENT" });
+  }
+  assert.deepEqual(await readdir(convDir), []);
+});
 
 test("subagents-only reaches the Paseo child's primary conversation but not native children", async t => {
   const { values, open, options } = await launchFixture(t);

@@ -15,6 +15,29 @@ import type {
   PolicyRule,
 } from "../shared/settings.ts";
 
+export type ProviderReadinessState =
+  | { readonly status: "ready" }
+  | { readonly status: "unready"; readonly reason: string };
+
+export type ProviderReadinessMap = Readonly<Record<string, ProviderReadinessState>>;
+
+function profileReadiness(
+  profile: HostAgentProfile,
+  providerSpec: string,
+  readiness?: ProviderReadinessMap,
+): ProviderReadinessState {
+  const base = profile.provider.trim().toLowerCase();
+  const keys = [providerSpec.toLowerCase()];
+  if (base === "pi" && profile.model?.includes("/")) {
+    keys.push("pi/" + profile.model.split("/")[0]!.trim().toLowerCase());
+  }
+  for (const key of [...keys, base]) {
+    const state = readiness?.[key];
+    if (state?.status === "unready") return state;
+  }
+  return { status: "ready" };
+}
+
 export interface HostAgentProfile {
   id: string;
   name: string;
@@ -297,6 +320,7 @@ export function resolveProfileSlot(
   ref: PolicyProfileRef | undefined,
   slotName: string,
   profiles: readonly HostAgentProfile[],
+  providerReadiness?: ProviderReadinessMap,
 ): ResolvedProfileSlot {
   const match = findMatchingHostProfile(ref, slotName, profiles);
 
@@ -323,7 +347,7 @@ export function resolveProfileSlot(
   }
 
   const p = match.profile;
-  const providerSpec = p.model ? `${p.provider}/${p.model}` : p.provider;
+  const providerSpec = p.model?.trim() ? `${p.provider.trim()}/${p.model.trim()}` : p.provider.trim();
 
   const settingsObj: Record<string, unknown> = {};
   if (p.modeId) settingsObj.modeId = p.modeId;
@@ -339,14 +363,21 @@ export function resolveProfileSlot(
     settingsObj.systemPrompt = p.systemPrompt.trim();
   }
 
+  const callTemplate: Record<string, unknown> = {
+    title: "<简短任务标题>",
+    provider: providerSpec,
+    ...(Object.keys(settingsObj).length > 0 ? { settings: settingsObj } : {}),
+    notifyOnFinish: true,
+    initialPrompt: "<任务指令或规格文件路径>",
+  };
   const lines = [
-    `- 已绑定 Paseo Profile「${p.name}」（服务端已预解析，**直接传入以下参数调用 \`create_agent\`，无需再调 \`list_profiles\`**）：`,
-    `  - \`provider\`: \`${JSON.stringify(providerSpec)}\``,
+    `- 已绑定 Paseo Profile「${p.name}」（服务端已预解析，**直接按以下 JSON 对象字段调用 \`create_agent\`，无需再调 \`list_profiles\`；注意 \`settings\` 必须为 JSON Object 严禁传字符串**）：`,
+    `  - 参数模板：\`${JSON.stringify(callTemplate)}\``,
   ];
-  if (Object.keys(settingsObj).length > 0) {
-    lines.push(`  - \`settings\`: \`${JSON.stringify(settingsObj)}\``);
+  const readiness = profileReadiness(p, providerSpec, providerReadiness);
+  if (readiness.status === "unready") {
+    lines.push(`  - ⚠️ **前置不可用告警**：当前主机该 Profile 暂未就绪（${readiness.reason}）。**严禁直接构造长提示词调用 \`create_agent\`**，请先告知用户登录/启用或按策略请求授权回退。`);
   }
-  lines.push(`  - \`notifyOnFinish\`: \`true\``);
   const profileNotes = formatProfileNotes(p.notes);
   if (profileNotes) {
     lines.push(`  - 角色说明：${profileNotes}`);
@@ -364,6 +395,7 @@ export function renderPolicyTemplate(
   policy: PolicyRule,
   context: PolicyEvaluationContext,
   profiles: readonly HostAgentProfile[],
+  providerReadiness?: ProviderReadinessMap,
 ): {
   renderedBody: string;
   resolvedProfiles: Record<
@@ -386,7 +418,7 @@ export function renderPolicyTemplate(
 
   // Also pre-evaluate declared profile slots so diagnostics show unused or bound slots cleanly.
   for (const [slot, ref] of Object.entries(policy.bindings.profiles ?? {})) {
-    const resolved = resolveProfileSlot(ref, slot, profiles);
+    const resolved = resolveProfileSlot(ref, slot, profiles, providerReadiness);
     resolvedProfiles[slot] = {
       status: resolved.status,
       matchedName: resolved.matchedName,
@@ -399,7 +431,7 @@ export function renderPolicyTemplate(
     (_fullMatch, kind: string, key: string, inlineFallback?: string) => {
       if (kind === "profile") {
         const ref = policy.bindings.profiles?.[key];
-        const slotResult = resolveProfileSlot(ref, key, profiles);
+        const slotResult = resolveProfileSlot(ref, key, profiles, providerReadiness);
         resolvedProfiles[key] = {
           status: slotResult.status,
           matchedName: slotResult.matchedName,
@@ -499,6 +531,7 @@ export function evaluatePolicies(
   settings: AgentPoliciesSettings,
   context: PolicyEvaluationContext,
   profiles: readonly HostAgentProfile[],
+  providerReadiness?: ProviderReadinessMap,
 ) {
   const items: PolicyEvaluationItem[] = [];
   const activeBlocks: string[] = [];
@@ -520,7 +553,7 @@ export function evaluatePolicies(
 
     const effectiveDelivery = forced ? "always" : rule.delivery.mode;
     const onDemand = effectiveDelivery === "on-demand";
-    const rendered = renderPolicyTemplate(rule, context, profiles);
+    const rendered = renderPolicyTemplate(rule, context, profiles, providerReadiness);
     items.push({
       id, name, priority, matched: true, effectiveDelivery,
       reason: forced ? "forced-on" : onDemand ? "matched-on-demand" : "matched",
@@ -553,8 +586,9 @@ export function formatPolicyAttachmentItem(
   policy: PolicyRule,
   context: PolicyEvaluationContext,
   profiles: readonly HostAgentProfile[],
+  providerReadiness?: ProviderReadinessMap,
 ): PluginAttachmentItem {
-  const { renderedBody, resolvedProfiles } = renderPolicyTemplate(policy, context, profiles);
+  const { renderedBody, resolvedProfiles } = renderPolicyTemplate(policy, context, profiles, providerReadiness);
   const boundSummary = Object.entries(resolvedProfiles)
     .filter(([, v]) => v.matchedName)
     .map(([slot, v]) => `${slot}→${v.matchedName}`)

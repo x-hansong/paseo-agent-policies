@@ -102,7 +102,7 @@ export const DEFAULT_MONITOR_TEMPLATE = `### 耗时等待与外部监控防打�
 为避免长耗时等待占用当前回合导致用户后续发消息触发取消（\`session/cancel\`），请严格按以下**正反双向分流规则**执行：
 
 #### 1. 保留给原生工具的场景（严禁被本策略拦截）
-- **多文件并发检索、代码阅读、调研、多视角审查、并行编码**：继续正常使用内置 \`invoke_subagent\` 或 \`run_workflow\`。
+- **快速多文件并发检索、代码阅读与轻量调研**：继续正常使用内置 \`invoke_subagent\` 或 \`run_workflow\`（编码实现或独立审查若命中专属委托策略，按对应策略执行）。
 - **秒级或短时间可直接返回的常规命令**（单次测试、构建检查、文件处理、Git 状态查询等）：继续直接使用 \`run_command\`。
 - **需要持续常驻的本地服务**（如 dev server、watcher、tunnel）：继续使用 \`IsDaemon: true\` 或 Paseo workspace script。
 
@@ -165,7 +165,7 @@ export const DEFAULT_CHORE_TEMPLATE = `### 杂活与批量任务分流策略
 为守卫主会话上下文并把高噪音、机械耗时的只读杂活分流给独立执行角色，请严格按以下**正反双向门槛**执行：
 
 #### 1. 保留给主会话与原生工具的场景（严禁外包）
-- **架构设计、核心代码实现与小改动**（预计 1–2 分钟内可直接完成）：由主会话直接处理。
+- **架构设计、接口契约与小改动**（预计 1–2 分钟内可直接完成）：由主会话直接处理。
 - **轻量快速的代码阅读与并行检索**：继续使用内置 \`invoke_subagent\`（\`research\`）或常规短命令，不引入外部 Agent 冷启动开销。
 - **外部阻塞轮询与长耗时守候**：遵循耗时监控策略（派完即 \`end_turn\`），不与本策略混用。
 
@@ -211,7 +211,7 @@ export const DEFAULT_ROUTINE_CHORES_POLICY: PolicyRule = {
 
 export const DEFAULT_REVIEW_TRIGGERS = [
   "- 用户明确要求审查或挑刺（如“审一下”、“review”、“检查一下风险”）",
-  "- 完成跨多文件、公共接口、配置存储或安全边界的重要改动，在最终提交或交付前（不确定的中等改动可先简短征询用户再触发）",
+  "- 完成跨多文件、公共接口、配置存储或安全边界的重要改动，且未经过跨模型实现与主会话交叉验收时，在最终提交或交付前触发",
   "- 同一故障连续修复 2 次仍未解决，需要独立第二视角做只读根因诊断",
 ].join("\n");
 
@@ -317,7 +317,9 @@ export const DEFAULT_PSTACK_ROUTING_POLICY: PolicyRule = {
 {{profile:worker}}
 所有 Paseo 委派设置 notifyOnFinish: true，被动等待回报，禁止轮询。
 3. 单模型家族轻量技能 how、why、no-comments、recall、reflect、setup-pstack 和轻量 swarm 仅用原生 invoke_subagent。
-4. {{var:extra_notes}}`,
+4. 规格超过 30 行时写入子会话可读的文件，initialPrompt 仅给出文件路径和简短任务说明。工作区有未提交改动时，先经用户确认提交基线再分叉；同一文件只允许一个写入者。
+5. Gemini 主会话已交叉验收非 Gemini 后端实现时，跳过重复的同模型审查。验收并合入后归档已完成的临时子会话和工作树。
+6. {{var:extra_notes}}`,
 };
 
 export interface PolicyPresetDefinition {

@@ -2,13 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AGY_SESSION_BUNDLE_ENV_VAR, type AgyHookStatus } from "../shared/contracts.ts";
+import { z } from "zod";
+import { AGY_SESSION_BUNDLE_ENV_VAR, type AgyHookStatus, sessionPolicyOverridesMapSchema } from "../shared/contracts.ts";
 import type { OnDemandCompiledRule } from "./engine.ts";
 
-export const AGY_HOOK_PLUGIN_VERSION = "0.4.0";
+export const AGY_HOOK_PLUGIN_VERSION = "0.5.0";
 const pluginName = "paseo-agent-policies";
 
 export interface AgyHookOptions {
+  piAgentDir?: string;
   geminiConfigDir?: string;
   cacheBaseDir?: string;
   nodeExecPath?: string;
@@ -76,9 +78,18 @@ function matchesFile(patterns, target) {
 
 function matchesPrompt(pattern, input) {
   const literal = /^\/(.+)\/([a-z]*)$/i.exec(pattern);
-  if (!literal) return input.toLowerCase().includes(pattern.toLowerCase());
-  try { return new RegExp(literal[1], literal[2]).test(input); }
-  catch { return false; }
+  if (literal) {
+    try { return new RegExp(literal[1], literal[2]).test(input); }
+    catch { return false; }
+  }
+  const esc = value => value.replace(/[.*+?^$()|{}[\]\\]/g, "\\$&");
+  if (/^[a-z0-9][a-z0-9_-]*$/i.test(pattern)) {
+    return new RegExp("(?<![a-z0-9_])" + esc(pattern) + "(?![a-z0-9_])", "i").test(input);
+  }
+  if (/^\/[a-z0-9][a-z0-9_-]*$/i.test(pattern)) {
+    return new RegExp("(?<![a-z0-9_/])" + esc(pattern) + "(?![a-z0-9_-])", "i").test(input);
+  }
+  return input.toLowerCase().includes(pattern.toLowerCase());
 }
 
 function read(file) {
@@ -253,6 +264,61 @@ export function resolveSessionBundlePath(agentId: string, options: AgyHookOption
   return path.join(paths(options).sessions, `${key}.json`);
 }
 
+const sessionIdentity = z.object({
+  updatedAt: z.number(),
+  agentId: z.string(),
+});
+
+const sessionMetaSchema = sessionIdentity.extend({
+  version: z.literal(1),
+  workspaceId: z.string().nullable(),
+  provider: z.string(),
+  cwd: z.string(),
+  isSubagent: z.boolean(),
+  overrides: sessionPolicyOverridesMapSchema.optional(),
+  hookLoadedAtOpen: z.boolean(),
+  startupAlwaysIds: z.array(z.string()),
+});
+
+export interface PersistedSessionMeta extends z.output<typeof sessionMetaSchema> {}
+
+export function resolveSessionMetaPath(agentId: string, options: AgyHookOptions = {}) {
+  return resolveSessionBundlePath(agentId, options).replace(/\.json$/, ".meta.json");
+}
+
+export async function writeSessionMeta(meta: PersistedSessionMeta, options: AgyHookOptions = {}) {
+  const file = resolveSessionMetaPath(meta.agentId, options);
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await atomicWrite(file, JSON.stringify(sessionMetaSchema.parse(meta)));
+}
+
+export async function readPersistedSessionMetas(options: AgyHookOptions = {}, maxAgeMs = 14 * 86400000) {
+  const { sessions } = paths(options);
+  const names = new Set(await readdir(sessions).catch(() => []));
+  const metas: PersistedSessionMeta[] = [];
+  const legacyBundleAgentIds: string[] = [];
+  const cutoff = Date.now() - maxAgeMs;
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.endsWith(".root.json")) continue;
+    const isMeta = name.endsWith(".meta.json");
+    if (!isMeta && names.has(name.replace(/\.json$/, ".meta.json"))) continue;
+    try {
+      const data: unknown = JSON.parse(await readFile(path.join(sessions, name), "utf8"));
+      if (isMeta) {
+        const meta = sessionMetaSchema.parse(data);
+        if (meta.updatedAt > cutoff) metas.push(meta);
+      } else {
+        const bundle = sessionIdentity.parse(data);
+        if (bundle.updatedAt > cutoff) legacyBundleAgentIds.push(bundle.agentId);
+      }
+    } catch {
+      // Ignore corrupt or concurrently removed cache entries independently.
+    }
+  }
+  metas.sort((a, b) => a.updatedAt - b.updatedAt);
+  return { metas, legacyBundleAgentIds };
+}
+
 export async function writeSessionOnDemandBundle(
   agentId: string,
   rules: readonly OnDemandCompiledRule[],
@@ -265,9 +331,12 @@ export async function writeSessionOnDemandBundle(
   return file;
 }
 
-export async function removeSessionOnDemandBundle(agentId: string, options: AgyHookOptions & { keepRootClaim?: boolean } = {}) {
+export async function removeSessionOnDemandBundle(agentId: string, options: AgyHookOptions & { keepRootClaim?: boolean; removeMeta?: boolean } = {}) {
   const file = resolveSessionBundlePath(agentId, options);
   await rm(file, { force: true });
+  if (options.removeMeta ?? !options.keepRootClaim) {
+    await rm(resolveSessionMetaPath(agentId, options), { force: true });
+  }
   if (!options.keepRootClaim) {
     await rm(`${file}.root.json`, { force: true });
     const stem = path.basename(file, ".json");
@@ -292,23 +361,25 @@ export async function pruneStaleSessionBundles(
   );
 
   for (const name of await readdir(sessions).catch(() => [])) {
-    if (!/^[a-f0-9]+\.json(?:\.root\.json)?$/.test(name)) continue;
-    const stem = name.endsWith(".json.root.json")
-      ? name.slice(0, -".json.root.json".length)
-      : name.slice(0, -".json".length);
-    if (protectedStems.has(stem)) continue;
-
+    const match = /^([a-f0-9]+)(\.meta|\.json\.root)?\.json$/.exec(name);
+    if (!match || protectedStems.has(match[1]!)) continue;
+    const base = path.join(sessions, match[1]!);
     const file = path.join(sessions, name);
     const info = await stat(file).catch(() => null);
     if (!info?.isFile() || info.mtimeMs >= cutoff) continue;
-    if (name.endsWith(".root.json")) {
-      const bundle = file.slice(0, -".root.json".length);
-      if (await stat(bundle).catch(() => null)) continue;
-      await rm(file, { force: true });
-    } else {
-      await rm(file, { force: true });
-      await rm(`${file}.root.json`, { force: true });
+    const bundle = base + ".json";
+    const meta = base + ".meta.json";
+    if (file === bundle) {
+      await rm(bundle, { force: true });
+      await rm(meta, { force: true });
+    } else if (file === meta) {
+      await rm(meta, { force: true });
+      const sibling = await stat(bundle).catch(() => null);
+      if (sibling && sibling.mtimeMs >= cutoff) continue;
+    } else if (await stat(bundle).catch(() => null) || await stat(meta).catch(() => null)) {
+      continue;
     }
+    await rm(bundle + ".root.json", { force: true });
   }
 
   const convDir = path.join(sessions, "conv-state");
@@ -320,7 +391,8 @@ export async function pruneStaleSessionBundles(
       if (protectedStems.has(stem)) continue;
       const hasBundle = await stat(path.join(sessions, `${stem}.json`)).catch(() => null);
       const hasClaim = await stat(path.join(sessions, `${stem}.json.root.json`)).catch(() => null);
-      if (hasBundle || hasClaim) continue;
+      const hasMeta = await stat(path.join(sessions, `${stem}.meta.json`)).catch(() => null);
+      if (hasBundle || hasClaim || hasMeta) continue;
     }
     const file = path.join(convDir, name);
     const info = await stat(file).catch(() => null);
