@@ -102,6 +102,11 @@ const rawAgentProfileSchema = z.object({
 
 const rawDaemonConfigSchema = z.object({
   agentProfiles: z.array(z.unknown()).optional(),
+  daemon: z
+    .object({
+      agentProfiles: z.array(z.unknown()).optional(),
+    })
+    .optional(),
 });
 
 function parseRawAgentProfiles(items: readonly unknown[]): HostAgentProfile[] {
@@ -131,7 +136,8 @@ async function readFallbackDaemonProfiles(paseoHomeDir?: string): Promise<HostAg
   try {
     const raw: unknown = JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
     const cfg = rawDaemonConfigSchema.safeParse(raw);
-    return cfg.success && cfg.data.agentProfiles ? parseRawAgentProfiles(cfg.data.agentProfiles) : [];
+    const list = cfg.success ? (cfg.data.daemon?.agentProfiles ?? cfg.data.agentProfiles) : undefined;
+    return list ? parseRawAgentProfiles(list) : [];
   } catch {
     return [];
   }
@@ -299,24 +305,66 @@ async function trackSession(
 }
 
 async function upgradeLegacySessions(sessions: ActiveSessions, hookOptions?: AgyHookOptions) {
-  if (!sessions.legacyAgentIds.size || !sessions.paseo?.agents?.list) return;
-  const options = { includeArchived: false, includeBackground: true, limit: 100 };
-  const result = await sessions.paseo.agents.list(options).catch(() => null);
-  for (const { agent } of result?.entries ?? []) {
-    if (!sessions.legacyAgentIds.has(agent.id) || agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
+  if (!sessions.legacyAgentIds.size || !sessions.paseo?.agents) return;
+  const candidateAgents = new Map<
+    string,
+    {
+      id: string;
+      workspaceId?: string | null;
+      provider: string;
+      cwd: string;
+      archivedAt?: string | null;
+      labels?: Readonly<Record<string, string>>;
+      metadata?: Readonly<Record<string, unknown>>;
+    }
+  >();
+
+  if (typeof sessions.paseo.agents.ref === "function") {
+    await Promise.all(
+      [...sessions.legacyAgentIds].map(async (id) => {
+        const fetched = await sessions.paseo?.agents?.ref?.(id)?.refresh?.().catch(() => null);
+        if (fetched?.agent) {
+          candidateAgents.set(fetched.agent.id, fetched.agent);
+        }
+      }),
+    );
+  }
+  if (candidateAgents.size < sessions.legacyAgentIds.size && typeof sessions.paseo.agents.list === "function") {
+    const options = { includeArchived: false, includeBackground: true, limit: 100 };
+    const result = await sessions.paseo.agents.list(options).catch(() => null);
+    for (const { agent } of result?.entries ?? []) {
+      if (sessions.legacyAgentIds.has(agent.id) && !candidateAgents.has(agent.id)) {
+        candidateAgents.set(agent.id, agent);
+      }
+    }
+  }
+
+  for (const agent of candidateAgents.values()) {
+    if (!sessions.legacyAgentIds.has(agent.id)) continue;
+    if (agent.archivedAt) {
+      sessions.legacyAgentIds.delete(agent.id);
+      await removeSessionOnDemandBundle(agent.id, hookOptions);
+      continue;
+    }
+    if (!isAntigravityProvider(agent.provider)) continue;
     const runtime = sessionPolicyRuntimeStateSchema.pick({ alwaysIds: true }).safeParse(
       agent.metadata?.[POLICY_RUNTIME_STATE_METADATA_KEY],
     );
-    await trackSession(sessions, {
-      agentId: agent.id,
-      workspaceId: agent.workspaceId ?? null,
-      provider: agent.provider,
-      cwd: agent.cwd,
-      isSubagent: isDelegatedSubagent(agent.labels),
-      overrides: parseSessionOverrides(agent.metadata),
-      hookLoadedAtOpen: true,
-      startupAlwaysIds: runtime.data?.alwaysIds ?? [],
-    }, sessions.profiles, hookOptions);
+    await trackSession(
+      sessions,
+      {
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        provider: agent.provider,
+        cwd: agent.cwd,
+        isSubagent: isDelegatedSubagent(agent.labels),
+        overrides: parseSessionOverrides(agent.metadata),
+        hookLoadedAtOpen: true,
+        startupAlwaysIds: runtime.data?.alwaysIds ?? [],
+      },
+      sessions.profiles,
+      hookOptions,
+    );
   }
 }
 
@@ -327,6 +375,11 @@ export async function refreshActiveSessionBundles(
   hookOptions?: AgyHookOptions,
 ) {
   await ensureHydrated(sessions, hookOptions);
+  if (sessions.paseo) {
+    sessions.profiles = await fetchHostProfiles(sessions.paseo);
+  } else if (!sessions.profiles.length) {
+    sessions.profiles = await readFallbackDaemonProfiles(hookOptions?.paseoHomeDir);
+  }
   await upgradeLegacySessions(sessions, hookOptions);
   if (!sessions.contexts.size) return;
   const [shared, { overrides }] = await Promise.all([
@@ -335,11 +388,6 @@ export async function refreshActiveSessionBundles(
   ]);
   const effective = mergeSettingsWithLocalOverrides(shared, overrides);
   const status = await inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
-  if (sessions.paseo) {
-    sessions.profiles = await fetchHostProfiles(sessions.paseo);
-  } else if (!sessions.profiles.length) {
-    sessions.profiles = await readFallbackDaemonProfiles(hookOptions?.paseoHomeDir);
-  }
   const probes = new Map<string, Promise<ProviderReadinessMap>>();
   await Promise.all(Array.from(sessions.contexts.values(), async session => {
     if (sessions.paseo && !probes.has(session.cwd)) {

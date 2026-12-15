@@ -91,7 +91,7 @@ test("companion installs idempotently, validates strictly and removes cleanly", 
   const dir = await ensureAgyHookInstalled(options);
   assert.deepEqual(await inspectAgyHookStatus(options), {
     enabledInAgyConfig: true, ready: true,
-    pluginDir: dir, installed: true, version: "0.5.1", autoInstallEffective: true, geminiConfigExists: true,
+    pluginDir: dir, installed: true, version: "0.5.2", autoInstallEffective: true, geminiConfigExists: true,
   });
   const files = ["plugin.json", "hooks.json", "hook.mjs"].map(name => path.join(dir, name));
   for (const file of files) await utimes(file, 1, 1);
@@ -287,7 +287,9 @@ test("reload recovers a session even while its bundle is disabled and protects i
   values.policies[0]!.bindings.profiles.backend = { id: "", name: "DiskProfile" };
   values.policies[0]!.template = "updated after reload {{profile:backend}}";
   await writeFile(path.join(options.paseoHomeDir, "config.json"), JSON.stringify({
-    agentProfiles: [{ id: "disk_1", name: "DiskProfile", provider: "codex", model: "disk-model" }],
+    daemon: {
+      agentProfiles: [{ id: "disk_1", name: "DiskProfile", provider: "codex", model: "disk-model" }],
+    },
   }));
   await refreshActiveSessionBundles(new ActiveSessions(), handle, local, options);
   const refreshed = await readFile(file, "utf8");
