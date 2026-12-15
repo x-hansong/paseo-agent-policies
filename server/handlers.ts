@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { z } from "zod";
 import type {
   PluginHandlerContext,
   PluginHookContext,
@@ -86,24 +87,62 @@ export async function readEffectiveSettings(
   return mergeSettingsWithLocalOverrides(shared, localSnap.overrides);
 }
 
-export async function fetchHostProfiles(
-  paseo: PluginHandlerContext["paseo"],
-): Promise<HostAgentProfile[]> {
-  try {
-    const configRes = await paseo.config.get();
-    const rawProfiles = configRes.config.agentProfiles ?? [];
-    return rawProfiles.map((p) => ({
+const rawAgentProfileSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string().nullish(),
+  modeId: z.string().nullish(),
+  thinkingOptionId: z.string().nullish(),
+  featureValues: z.record(z.string(), z.unknown()).nullish(),
+  options: z.record(z.string(), z.unknown()).nullish(),
+  systemPrompt: z.string().nullish(),
+  notes: z.string().nullish(),
+});
+
+const rawDaemonConfigSchema = z.object({
+  agentProfiles: z.array(z.unknown()).optional(),
+});
+
+function parseRawAgentProfiles(items: readonly unknown[]): HostAgentProfile[] {
+  const parsed: HostAgentProfile[] = [];
+  for (const item of items) {
+    const res = rawAgentProfileSchema.safeParse(item);
+    if (!res.success) continue;
+    const p = res.data;
+    parsed.push({
       id: p.id,
       name: p.name,
       provider: p.provider,
       model: p.model ?? null,
       modeId: p.modeId ?? null,
       thinkingOptionId: p.thinkingOptionId ?? null,
-      featureValues: (p as { featureValues?: Record<string, unknown> | null }).featureValues ?? null,
-      options: (p as { options?: Record<string, unknown> | null }).options ?? null,
-      systemPrompt: (p as { systemPrompt?: string | null }).systemPrompt ?? null,
+      featureValues: p.featureValues ?? null,
+      options: p.options ?? null,
+      systemPrompt: p.systemPrompt ?? null,
       notes: p.notes ?? null,
-    }));
+    });
+  }
+  return parsed;
+}
+
+async function readFallbackDaemonProfiles(paseoHomeDir?: string): Promise<HostAgentProfile[]> {
+  const home = paseoHomeDir ?? (process.env.PASEO_HOME?.trim() || path.join(os.homedir(), ".paseo"));
+  try {
+    const raw: unknown = JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
+    const cfg = rawDaemonConfigSchema.safeParse(raw);
+    return cfg.success && cfg.data.agentProfiles ? parseRawAgentProfiles(cfg.data.agentProfiles) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchHostProfiles(
+  paseo: PluginHandlerContext["paseo"],
+): Promise<HostAgentProfile[]> {
+  try {
+    const configRes = await paseo.config.get();
+    return parseRawAgentProfiles(configRes.config.agentProfiles ?? []);
   } catch (err) {
     console.error(
       "[paseo-agent-policies] failed to read agentProfiles:",
@@ -296,7 +335,11 @@ export async function refreshActiveSessionBundles(
   ]);
   const effective = mergeSettingsWithLocalOverrides(shared, overrides);
   const status = await inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
-  if (sessions.paseo) sessions.profiles = await fetchHostProfiles(sessions.paseo);
+  if (sessions.paseo) {
+    sessions.profiles = await fetchHostProfiles(sessions.paseo);
+  } else if (!sessions.profiles.length) {
+    sessions.profiles = await readFallbackDaemonProfiles(hookOptions?.paseoHomeDir);
+  }
   const probes = new Map<string, Promise<ProviderReadinessMap>>();
   await Promise.all(Array.from(sessions.contexts.values(), async session => {
     if (sessions.paseo && !probes.has(session.cwd)) {

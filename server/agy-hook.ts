@@ -6,10 +6,11 @@ import { z } from "zod";
 import { AGY_SESSION_BUNDLE_ENV_VAR, type AgyHookStatus, sessionPolicyOverridesMapSchema } from "../shared/contracts.ts";
 import type { OnDemandCompiledRule } from "./engine.ts";
 
-export const AGY_HOOK_PLUGIN_VERSION = "0.5.0";
+export const AGY_HOOK_PLUGIN_VERSION = "0.5.1";
 const pluginName = "paseo-agent-policies";
 
 export interface AgyHookOptions {
+  paseoHomeDir?: string;
   piAgentDir?: string;
   geminiConfigDir?: string;
   cacheBaseDir?: string;

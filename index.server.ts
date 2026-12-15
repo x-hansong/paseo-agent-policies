@@ -1,4 +1,4 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   inspectAgyHookRpc,
   syncAgyHookRpc,
@@ -44,6 +44,15 @@ export default function contribute(server: PluginServerContext) {
     return result;
   }
 
+  let syncedWithPaseo = false;
+  function bindPaseo(paseo: PluginHandlerContext["paseo"]) {
+    sessions.paseo = paseo;
+    if (!syncedWithPaseo) {
+      syncedWithPaseo = true;
+      void enqueue(() => refreshActiveSessionBundles(sessions, settings));
+    }
+  }
+
   const prune = () => {
     void enqueue(async () => {
       await ensureHydrated(sessions);
@@ -56,6 +65,7 @@ export default function contribute(server: PluginServerContext) {
   void enqueue(async () => {
     const status = await handleInspectAgyHook({});
     if (status.geminiConfigExists && status.enabledInAgyConfig && status.autoInstallEffective) await ensureAgyHookInstalled();
+    await refreshActiveSessionBundles(sessions, settings);
   });
   const unsubscribe = settings.subscribe(() =>
     enqueue(() => refreshActiveSessionBundles(sessions, settings)),
@@ -63,36 +73,49 @@ export default function contribute(server: PluginServerContext) {
   server.handle(inspectAgyHookRpc, input => handleInspectAgyHook(input));
   server.handle(syncAgyHookRpc, (input, context) => enqueue(async () => {
     sessions.paseo = context.paseo;
+    syncedWithPaseo = true;
     const status = await handleSyncAgyHook(input);
     await refreshActiveSessionBundles(sessions, settings);
     return status;
   }));
 
   server.handle(inspectEnvironmentRpc, (input, context) => {
-    sessions.paseo = context.paseo;
+    bindPaseo(context.paseo);
     return handleInspectEnvironment(input, context);
   });
   server.handle(readLocalOverridesRpc, (input) => handleReadLocalOverrides(input));
   server.handle(writeLocalOverridesRpc, (input, context) =>
     enqueue(() => {
       sessions.paseo = context.paseo;
+      syncedWithPaseo = true;
       return handleWriteLocalOverrides(input, undefined, undefined, sessions, settings);
     }),
   );
   server.handle(previewPoliciesRpc, (input, context) => {
-    sessions.paseo = context.paseo;
+    bindPaseo(context.paseo);
     return handlePreviewPolicies(input, context, settings);
   });
-  server.handle(searchPolicyAttachmentsRpc, (input, context) =>
-    handleSearchPolicyAttachments(input, context, settings),
-  );
-  server.handle(renderPolicyAttachmentRpc, (input, context) =>
-    handleRenderPolicyAttachment(input, context, settings),
-  );
+  server.handle(searchPolicyAttachmentsRpc, (input, context) => {
+    bindPaseo(context.paseo);
+    return handleSearchPolicyAttachments(input, context, settings);
+  });
+  server.handle(renderPolicyAttachmentRpc, (input, context) => {
+    bindPaseo(context.paseo);
+    return handleRenderPolicyAttachment(input, context, settings);
+  });
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) =>
-    enqueue(() => handleAgentOpenBefore(request, context, settings, undefined, undefined, sessions)),
+    enqueue(async () => {
+      const firstBind = !syncedWithPaseo;
+      sessions.paseo = context.paseo;
+      syncedWithPaseo = true;
+      if (firstBind) await refreshActiveSessionBundles(sessions, settings);
+      return handleAgentOpenBefore(request, context, settings, undefined, undefined, sessions);
+    }),
   );
+  const removeTurnHook = server.addHook("agent.turn.before", async (_event, context) => {
+    bindPaseo(context.paseo);
+  });
   const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) =>
     enqueue(async () => {
       sessions.contexts.delete(agent.id);
@@ -105,6 +128,7 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(pruneTimer);
     unsubscribe();
     removeOpenHook();
+    removeTurnHook();
     removeArchiveHook();
   };
 }
