@@ -311,9 +311,7 @@ export async function readPersistedSessionMetas(options: AgyHookOptions = {}, ma
         const bundle = sessionIdentity.parse(data);
         if (bundle.updatedAt > cutoff) legacyBundleAgentIds.push(bundle.agentId);
       }
-    } catch {
-      // Ignore corrupt or concurrently removed cache entries independently.
-    }
+    } catch {}
   }
   metas.sort((a, b) => a.updatedAt - b.updatedAt);
   return { metas, legacyBundleAgentIds };

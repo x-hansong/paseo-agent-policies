@@ -5,11 +5,11 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 每当交互式 Agent 会话创建、恢复或重新打开时，插件通过 `agent.open.before` 钩子按优先级评估已配置的策略列表（匹配 Provider、工作目录过滤规则、`root-only / subagents-only / all` 会话角色，以及新建会话时的输入框覆盖开关）。命中的策略支持两种投递时机：
 
 - **启动常驻（`always`，默认）**：在服务端完成模板渲染后拼装为 `<paseo-agent-policies>` 块追加到会话启动 System Prompt。
-- **按需 Hook 注入（`on-demand`，0 启动字节）**：会话启动时不向 System Prompt 写入任何内容。插件会自动在本机独立目录 `~/.gemini/config/plugins/paseo-agent-policies/` 下发并维护伴生 Antigravity Hook 插件（`SessionStart` + `PostToolUse` + `PreInvocation`，不修改共享 `~/.gemini/config/hooks.json`），将服务端预渲染好的策略 bundle 路径通过 `PASEO_AGENT_POLICIES_SESSION_FILE` 注入 `agy acp`。仅当模型通过 `read_file` / `view_file` 读取匹配路径的技能/文件，或本轮用户输入命中触发规则时，才在单场对话中自动注入 1 次；顶层会话原子锁会自动隔离 `agy` 内置 `invoke_subagent` 子会话，终端裸跑 `agy` 则直接毫秒级空返回。
+- **按需 Hook 注入（`on-demand`，0 启动字节）**：会话启动时不向 System Prompt 写入任何内容。插件会自动在本机独立目录 `~/.gemini/config/plugins/paseo-agent-policies/` 下发并维护伴生 Antigravity Hook 插件（`SessionStart` + `PostToolUse` + `PreInvocation`，不修改共享 `~/.gemini/config/hooks.json`），将服务端预渲染好的策略 bundle 路径通过 `PASEO_AGENT_POLICIES_SESSION_FILE` 注入 `agy acp`。仅当模型通过 `read_file` / `view_file` 读取匹配路径的技能/文件，或本轮用户输入命中触发规则（纯英文词与斜杠命令自动遵守词边界匹配，避免子串误触发）时，才在单场对话中自动注入 1 次；顶层会话原子锁会自动隔离 `agy` 内置 `invoke_subagent` 子会话，终端裸跑 `agy` 则直接毫秒级空返回。
 
 策略模板支持三类占位符：
 
-- `{{profile:<槽位>}}`：在服务端读取当前主机已配置的 Paseo Profile（优先按 Profile ID 精确匹配，跨主机同步时自动按 Profile 名称兜底匹配），预先展开为可直接传给 `create_agent` 的 `provider`、`settings`、`notifyOnFinish: true` 参数以及可选的 Profile `notes`（角色说明），省去模型额外调用 `list_profiles`。
+- `{{profile:<槽位>}}`：在服务端读取当前主机已配置的 Paseo Profile（优先按 Profile ID 精确匹配，跨主机同步时自动按 Profile 名称兜底匹配），预先展开为单条完整 `create_agent` JSON 对象参数模板（确保 `settings` 以 JSON Object 传递）及可选的 Profile `notes`（角色说明），并在目标 Provider 或 Pi 子服务商凭据未就绪时输出前置告警，省去模型额外调用 `list_profiles` 或白烧长提示词。
 - `{{var:<变量名>}}`：将常改的耗时场景清单、附加约束拆分为独立可编辑变量，无需频繁改动主模板结构。
 - `{{agent.provider}}`、`{{agent.cwd}}`、`{{agent.workspaceId}}`、`{{agent.id}}`：注入当前会话上下文信息。
 
@@ -28,6 +28,6 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 - **分层配置与运行时目录（兼顾多机同步与单机定制）**：
   - **跨机共享基线层**：保存在 Paseo 标准插件设置目录（`$PASEO_HOME/plugin-settings/paseo-agent-policies/`），可直接配合 `paseo-fleet-sync` 在多台主机间自动同步策略模板、注入时机与默认触发规则。
   - **本机专属覆盖层**：保存在同步目录之外的 `~/.config/paseo/agent-policies.local.json`（遵循 `XDG_CONFIG_HOME`）。每台机器可独立覆盖总开关、单条策略开关、`{{profile:<槽位>}}` 绑定、`{{var:<变量>}}`、工作区目录过滤或本机 Hook 自动安装开关，零 Git 冲突。生效优先级为：`单会话 Composer 覆盖 > 本机专属覆盖 > 跨机共享基线`。
-  - **按需 Hook 与会话缓存**：伴生 Hook 位于 `~/.gemini/config/plugins/paseo-agent-policies/`，单会话预渲染 bundle 位于 `~/.cache/paseo-agent-policies/sessions/`（遵循 `XDG_CACHE_HOME`），策略编辑保存时自动热刷新活跃会话 bundle，会话归档或超过 14 天自动清理。
-- **读取范围**：仅在本机 Daemon 内读取 `agentProfiles` 与 Provider 列表用于下拉选择和模板预展开，不发起任何外部网络请求。
+  - **按需 Hook 与会话缓存**：伴生 Hook 位于 `~/.gemini/config/plugins/paseo-agent-policies/`，单会话预渲染 bundle 与 `.meta.json` 活跃会话快照位于 `~/.cache/paseo-agent-policies/sessions/`（遵循 `XDG_CACHE_HOME`），支持插件重载或升级后自动恢复活跃会话跟踪，策略编辑保存时实时热刷新活跃会话 bundle，会话归档或超过 14 天自动清理。
+- **读取范围**：仅在本机 Daemon 内读取 `agentProfiles`、Provider 可用性快照、活跃会话元数据及 `~/.pi/agent/auth.json` 顶层键名存在性（不读取或传输任何密钥值）用于模板预展开与就绪告警，不发起任何外部网络请求。
 - **已知边界**：`on-demand` 按需 Hook 适用于 Antigravity 系列 Provider（`antigravity`、`better-paseo-antigravity`、`better-paseo-antigravity-custom`）；其他 Provider 如需临时使用按需策略，可在新建会话输入框中将其切为强制开启，或通过 `+` 附件源 / `/policies <策略ID>` 单轮挂载。每个主机最多支持配置 64 条策略。
