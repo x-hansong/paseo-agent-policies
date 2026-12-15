@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import { AGY_SESSION_BUNDLE_ENV_VAR } from "../shared/contracts.ts";
 import type {
+  AgyHookStatus,
   inspectAgyHookRpc,
   syncAgyHookRpc,
   inspectEnvironmentRpc,
@@ -26,6 +27,7 @@ import {
   type PolicyEvaluationContext,
   evaluatePolicies,
   formatPolicyAttachmentItem,
+  isAntigravityProvider,
   isDelegatedSubagent,
   mergeSettingsWithLocalOverrides,
   parseSessionOverrides,
@@ -36,6 +38,7 @@ import {
   inspectAgyHookStatus,
   removeAgyHookInstalled,
   removeSessionOnDemandBundle,
+  resolveSessionBundlePath,
   writeSessionOnDemandBundle,
 } from "./agy-hook.ts";
 import { readLocalHostOverrides, writeLocalHostOverrides } from "./local-overrides.ts";
@@ -98,17 +101,26 @@ export async function fetchHostProfiles(
   }
 }
 
+function isAgyHookAvailableForHost(status: AgyHookStatus) {
+  return status.enabledInAgyConfig && (status.installed || status.autoInstallEffective);
+}
+
 export class ActiveSessions {
+  paseo?: PluginHandlerContext["paseo"];
   contexts = new Map<string, PolicyEvaluationContext>();
   profiles: HostAgentProfile[] = [];
 
-  remember(session: PolicyEvaluationContext, profiles: HostAgentProfile[]) {
+  remember(session: PolicyEvaluationContext, profiles: HostAgentProfile[]): string | undefined {
+    if (!isAntigravityProvider(session.provider)) return;
     this.profiles = profiles;
     this.contexts.delete(session.agentId);
     this.contexts.set(session.agentId, session);
-    if (this.contexts.size > 256) {
+    if (this.contexts.size > 1024) {
       const oldest = this.contexts.keys().next();
-      if (!oldest.done) this.contexts.delete(oldest.value);
+      if (!oldest.done) {
+        this.contexts.delete(oldest.value);
+        return oldest.value;
+      }
     }
   }
 }
@@ -120,9 +132,16 @@ export async function refreshActiveSessionBundles(
   hookOptions?: AgyHookOptions,
 ) {
   if (!sessions.contexts.size) return;
-  const effective = await readEffectiveSettings(settingsHandle, localOverridesPath);
+  const [shared, { overrides }] = await Promise.all([
+    readPoliciesSettings(settingsHandle),
+    readLocalHostOverrides(localOverridesPath),
+  ]);
+  const effective = mergeSettingsWithLocalOverrides(shared, overrides);
+  const status = await inspectAgyHookStatus(hookOptions, overrides.agyHookAutoInstall !== false);
+  const agyHookAvailable = isAgyHookAvailableForHost(status);
+  if (sessions.paseo) sessions.profiles = await fetchHostProfiles(sessions.paseo);
   await Promise.all(Array.from(sessions.contexts.values(), async session => {
-    const { onDemandRules } = evaluatePolicies(effective, session, sessions.profiles);
+    const { onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, sessions.profiles);
     if (onDemandRules.length) {
       await writeSessionOnDemandBundle(session.agentId, onDemandRules, hookOptions);
     } else {
@@ -140,6 +159,7 @@ export async function handleAgentOpenBefore(
   hookOptions?: AgyHookOptions,
   sessions?: ActiveSessions,
 ): Promise<PluginSessionOpenRequest | undefined> {
+  if (sessions) sessions.paseo = context.paseo;
   if (request.purpose === "history" || request.background) {
     return undefined;
   }
@@ -158,20 +178,38 @@ export async function handleAgentOpenBefore(
     overrides: parseSessionOverrides(request.metadata as Readonly<Record<string, unknown>>),
   };
   const effective = mergeSettingsWithLocalOverrides(shared, localSnap.overrides);
-  const { injectedPrompt, onDemandRules } = evaluatePolicies(effective, session, profiles);
-  let bundlePath: string | undefined;
-  if (onDemandRules.length) {
-    if (localSnap.overrides.agyHookAutoInstall !== false) {
-      await ensureAgyHookInstalled(hookOptions);
+  const autoInstall = localSnap.overrides.agyHookAutoInstall !== false;
+  const isAgy = isAntigravityProvider(request.provider);
+  const logSetupError = (err: unknown) =>
+    console.error("[paseo-agent-policies] on-demand hook setup failed:", err);
+  let agyHookAvailable = false;
+  if (isAgy) {
+    try {
+      agyHookAvailable = isAgyHookAvailableForHost(await inspectAgyHookStatus(hookOptions, autoInstall));
+    } catch (err) {
+      logSetupError(err);
     }
-    bundlePath = await writeSessionOnDemandBundle(request.agentId, onDemandRules, {
-      ...hookOptions,
-      resetRootClaim: request.reason === "create",
-    });
-  } else {
-    await removeSessionOnDemandBundle(request.agentId, hookOptions).catch(() => {});
   }
-  sessions?.remember(session, profiles);
+  const { injectedPrompt, onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, profiles);
+  let bundlePath: string | undefined;
+  if (isAgy) {
+    try {
+      const evictedId = sessions?.remember(session, profiles);
+      if (evictedId !== undefined) {
+        await removeSessionOnDemandBundle(evictedId, { ...hookOptions, keepRootClaim: true });
+      }
+      if (agyHookAvailable && autoInstall) await ensureAgyHookInstalled(hookOptions);
+      const resetRootClaim = request.reason === "create";
+      if (onDemandRules.length) {
+        await writeSessionOnDemandBundle(request.agentId, onDemandRules, { ...hookOptions, resetRootClaim });
+      } else {
+        await removeSessionOnDemandBundle(request.agentId, { ...hookOptions, keepRootClaim: !resetRootClaim });
+      }
+      if (agyHookAvailable) bundlePath = resolveSessionBundlePath(request.agentId, hookOptions);
+    } catch (err) {
+      logSetupError(err);
+    }
+  }
   if (!injectedPrompt && !bundlePath) return undefined;
   return {
     ...request,
@@ -293,6 +331,7 @@ export async function handlePreviewPolicies(
   context: PluginHandlerContext,
   settingsHandle: PoliciesSettingsHandle,
   localOverridesPath?: string,
+  hookOptions?: AgyHookOptions,
 ): Promise<RpcOutput<typeof previewPoliciesRpc>> {
   const [sharedSettings, localSnap, profiles] = await Promise.all([
     readPoliciesSettings(settingsHandle),
@@ -304,6 +343,11 @@ export async function handlePreviewPolicies(
     ? sharedSettings
     : mergeSettingsWithLocalOverrides(sharedSettings, localSnap.overrides);
 
+  let agyHookAvailable: boolean | undefined;
+  if (isAntigravityProvider(input.provider)) {
+    const status = await inspectAgyHookStatus(hookOptions, localSnap.overrides.agyHookAutoInstall !== false);
+    agyHookAvailable = input.ignoreLocalOverrides ? status.enabledInAgyConfig : isAgyHookAvailableForHost(status);
+  }
   const { onDemandRules: _compiled, ...preview } = evaluatePolicies(
     effective,
     {
@@ -312,6 +356,7 @@ export async function handlePreviewPolicies(
       provider: input.provider,
       cwd: input.cwd,
       isSubagent: input.isSubagent,
+      agyHookAvailable,
       overrides: input.overrides,
     },
     profiles,

@@ -85,9 +85,15 @@ function read(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+const MAX_BUNDLE_AGE_MS = 14 * 86400000;
+
 function run(sessionFile, payload) {
   const { conversationId, artifactDirectoryPath, hookEventName, toolCall, lastUserInput } = payload;
-  if (!conversationId || !fs.existsSync(sessionFile)) return {};
+  if (!conversationId) return {};
+  // Claim the primary conversation even before the first policy is enabled.
+  if (hookEventName === "SessionStart") {
+    fs.mkdirSync(path.dirname(sessionFile), { recursive: true, mode: 0o700 });
+  } else if (!fs.existsSync(sessionFile)) return {};
   const claim = sessionFile + ".root.json";
   let rootConversationId = conversationId;
   try {
@@ -98,6 +104,8 @@ function run(sessionFile, payload) {
   }
   const child = Boolean(rootConversationId && rootConversationId !== conversationId);
   if (hookEventName !== "PostToolUse" && hookEventName !== "PreInvocation") return {};
+  const bundle = read(sessionFile);
+  if (typeof bundle.updatedAt === "number" && Date.now() - bundle.updatedAt > MAX_BUNDLE_AGE_MS) return {};
   const stateFile = artifactDirectoryPath
     ? path.join(artifactDirectoryPath, "scratch", ".paseo-agent-policies-state.json")
     : path.join(path.dirname(sessionFile), "conv-state",
@@ -113,9 +121,11 @@ function run(sessionFile, payload) {
     fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
     fs.renameSync(temp, stateFile);
   }
-  const eligible = read(sessionFile).rules.filter(rule => !injected.has(rule.id) &&
-    (rule.agentRole === "all" || rule.agentRole === (child ? "subagents-only" : "root-only")));
+  // Paseo already filtered roles. Only "all" propagates to native children.
+  const eligible = bundle.rules.filter(rule => !injected.has(rule.id) &&
+    (rule.agentRole === "all" || !child));
   if (hookEventName === "PostToolUse") {
+    if (typeof payload.error === "string" ? payload.error.trim().length > 0 : Boolean(payload.error)) return {};
     const args = toolCall?.args;
     const target = ["Path", "AbsolutePath", "File", "file_path", "path", "TargetFile"]
       .map(key => args?.[key]).find(value => typeof value === "string" && value.trim());
@@ -204,8 +214,18 @@ export async function inspectAgyHookStatus(options: AgyHookOptions = {}, autoIns
     const manifest = JSON.parse(manifestText ?? "{}");
     if (typeof manifest.version === "string") version = manifest.version;
   } catch { /* Partial installs are repaired by ensureAgyHookInstalled. */ }
+  const configText = await readFile(path.join(config, "config.json"), "utf8").catch(() => null);
+  let enabledInAgyConfig = true;
+  if (configText) {
+    try {
+      enabledInAgyConfig = JSON.parse(configText)?.plugins?.[pluginName]?.enabled !== false;
+    } catch { /* Only an explicit false disables delivery. */ }
+  }
+  const installed = Boolean(version && hooks && script);
   return {
-    installed: Boolean(version && hooks && script),
+    installed,
+    enabledInAgyConfig,
+    ready: installed && enabledInAgyConfig,
     autoInstallEffective,
     geminiConfigExists,
     pluginDir,
@@ -227,7 +247,7 @@ export async function removeAgyHookInstalled(options: AgyHookOptions = {}) {
   await rm(paths(options).pluginDir, { recursive: true, force: true });
 }
 
-function bundlePath(agentId: string, options: AgyHookOptions) {
+export function resolveSessionBundlePath(agentId: string, options: AgyHookOptions = {}): string {
   const key = createHash("sha256").update(agentId).digest("hex");
   return path.join(paths(options).sessions, `${key}.json`);
 }
@@ -237,7 +257,7 @@ export async function writeSessionOnDemandBundle(
   rules: readonly OnDemandCompiledRule[],
   options: AgyHookOptions & { resetRootClaim?: boolean } = {},
 ) {
-  const file = bundlePath(agentId, options);
+  const file = resolveSessionBundlePath(agentId, options);
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   if (options.resetRootClaim) await rm(`${file}.root.json`, { force: true });
   await atomicWrite(file, JSON.stringify({ version: 1, agentId, updatedAt: Date.now(), rules }));
@@ -245,7 +265,7 @@ export async function writeSessionOnDemandBundle(
 }
 
 export async function removeSessionOnDemandBundle(agentId: string, options: AgyHookOptions & { keepRootClaim?: boolean } = {}) {
-  const file = bundlePath(agentId, options);
+  const file = resolveSessionBundlePath(agentId, options);
   await rm(file, { force: true });
   if (!options.keepRootClaim) await rm(`${file}.root.json`, { force: true });
 }

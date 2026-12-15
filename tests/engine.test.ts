@@ -306,7 +306,7 @@ test("handleAgentOpenBefore skips history/background opens and appends prompt fo
     mockContext,
     mockSettings,
     "/nonexistent/test-local-overrides.json",
-    { cacheBaseDir },
+    { cacheBaseDir, geminiConfigDir: path.join(cacheBaseDir, "config") },
   );
   assert.ok(interactiveRes);
   assert.equal(interactiveRes.appendSystemPrompt?.length, 2);
@@ -611,6 +611,10 @@ test("delivery defaults to startup; on-demand eligibility follows scope and Comp
   assert.deepEqual(result.items.map(item => [item.reason, item.effectiveDelivery]), [
     ["matched", "always"], ["empty-triggers", null], ["matched-on-demand", "on-demand"],
   ]);
+  const disabled = evaluatePolicies(settings, { ...context, agyHookAvailable: false }, []);
+  assert.equal(disabled.onDemandPrompt, null);
+  assert.equal(disabled.items[2]?.reason, "hook-disabled");
+  assert.match(disabled.injectedPrompt!, /startup/);
   const unsupported = evaluatePolicies(settings, { ...context, provider: "codex" }, []);
   assert.equal(unsupported.onDemandPrompt, null);
   assert.equal(unsupported.items[2]?.reason, "hook-unsupported-provider");

@@ -10,6 +10,8 @@ export const AGY_SESSION_BUNDLE_ENV_VAR = "PASEO_AGENT_POLICIES_SESSION_FILE";
 
 export const agyHookStatusSchema = z.object({
   installed: z.boolean(),
+  enabledInAgyConfig: z.boolean(),
+  ready: z.boolean(),
   autoInstallEffective: z.boolean(),
   geminiConfigExists: z.boolean(),
   pluginDir: z.string(),
@@ -87,6 +89,7 @@ export const policyEvaluationItemSchema = z.object({
     "matched-on-demand",
     "empty-triggers",
     "hook-unsupported-provider",
+    "hook-disabled",
     "forced-on",
     "master-disabled",
     "policy-disabled",

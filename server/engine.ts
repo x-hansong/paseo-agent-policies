@@ -34,6 +34,7 @@ export interface PolicyEvaluationContext {
   provider: string;
   cwd: string;
   isSubagent: boolean;
+  agyHookAvailable?: boolean;
   overrides?: SessionPolicyOverridesMap;
 }
 
@@ -476,6 +477,7 @@ function skipReason(
   if (!matchesWorkspacePatterns(workspacePatterns, context.cwd)) return "workspace-mismatch";
   if (rule.delivery.mode === "on-demand") {
     if (!isAntigravityProvider(context.provider)) return "hook-unsupported-provider";
+    if (context.agyHookAvailable === false) return "hook-disabled";
     if (!rule.delivery.filePatterns.length && !rule.delivery.promptPatterns.length) {
       return "empty-triggers";
     }

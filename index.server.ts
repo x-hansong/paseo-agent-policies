@@ -43,27 +43,36 @@ export default function contribute(server: PluginServerContext) {
     return result;
   }
 
-  void pruneStaleSessionBundles().catch(logError);
+  const prune = () => { void enqueue(() => pruneStaleSessionBundles()); };
+  prune();
+  const pruneTimer = setInterval(prune, 12 * 3600 * 1000);
+  pruneTimer.unref?.();
   void enqueue(async () => {
     const status = await handleInspectAgyHook({});
-    if (status.geminiConfigExists && status.autoInstallEffective) await ensureAgyHookInstalled();
+    if (status.geminiConfigExists && status.enabledInAgyConfig && status.autoInstallEffective) await ensureAgyHookInstalled();
   });
   const unsubscribe = settings.subscribe(() =>
     enqueue(() => refreshActiveSessionBundles(sessions, settings)),
   );
   server.handle(inspectAgyHookRpc, input => handleInspectAgyHook(input));
-  server.handle(syncAgyHookRpc, input => enqueue(() => handleSyncAgyHook(input)));
+  server.handle(syncAgyHookRpc, input => enqueue(async () => {
+    const status = await handleSyncAgyHook(input);
+    await refreshActiveSessionBundles(sessions, settings);
+    return status;
+  }));
 
-  server.handle(inspectEnvironmentRpc, (input, context) =>
-    handleInspectEnvironment(input, context),
-  );
+  server.handle(inspectEnvironmentRpc, (input, context) => {
+    sessions.paseo = context.paseo;
+    return handleInspectEnvironment(input, context);
+  });
   server.handle(readLocalOverridesRpc, (input) => handleReadLocalOverrides(input));
   server.handle(writeLocalOverridesRpc, input =>
     enqueue(() => handleWriteLocalOverrides(input, undefined, undefined, sessions, settings)),
   );
-  server.handle(previewPoliciesRpc, (input, context) =>
-    handlePreviewPolicies(input, context, settings),
-  );
+  server.handle(previewPoliciesRpc, (input, context) => {
+    sessions.paseo = context.paseo;
+    return handlePreviewPolicies(input, context, settings);
+  });
   server.handle(searchPolicyAttachmentsRpc, (input, context) =>
     handleSearchPolicyAttachments(input, context, settings),
   );
@@ -82,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   return () => {
+    clearInterval(pruneTimer);
     unsubscribe();
     removeOpenHook();
     removeArchiveHook();

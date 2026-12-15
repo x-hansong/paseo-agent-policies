@@ -15,12 +15,14 @@ import {
   pruneStaleSessionBundles,
   removeAgyHookInstalled,
   removeSessionOnDemandBundle,
+  resolveSessionBundlePath,
   writeSessionOnDemandBundle,
 } from "../server/agy-hook.ts";
 import { evaluatePolicies, type OnDemandCompiledRule } from "../server/engine.ts";
 import {
   ActiveSessions,
   handleAgentOpenBefore,
+  handlePreviewPolicies,
   handleSyncAgyHook,
   handleWriteLocalOverrides,
   refreshActiveSessionBundles,
@@ -85,6 +87,7 @@ test("companion installs idempotently, validates strictly and removes cleanly", 
   assert.equal(before.installed, false);
   const dir = await ensureAgyHookInstalled(options);
   assert.deepEqual(await inspectAgyHookStatus(options), {
+    enabledInAgyConfig: true, ready: true,
     pluginDir: dir, installed: true, version: "0.4.0", autoInstallEffective: true, geminiConfigExists: true,
   });
   const files = ["plugin.json", "hooks.json", "hook.mjs"].map(name => path.join(dir, name));
@@ -143,7 +146,7 @@ test("root claim protects native child conversations across bundle refresh and r
   assert.deepEqual(JSON.parse(await readFile(file + ".root.json", "utf8")), { rootConversationId: "root" });
   assert.deepEqual(invoke(post, "child"), {});
   const message = invoke(pre, "child").injectSteps[0].systemMessage.systemMessage;
-  assert.equal(message, '<paseo-agent-policies count="2" delivery="on-demand">\nchild\n\nall\n</paseo-agent-policies>');
+  assert.equal(message, '<paseo-agent-policies count="1" delivery="on-demand">\nall\n</paseo-agent-policies>');
   assert.deepEqual(invoke(prompt, "child"), {});
   assert.match(invoke(prompt).injectSteps[0].systemMessage.systemMessage, /pstack-paseo-routing/);
   await writeSessionOnDemandBundle("../agent", [rule], { ...options, resetRootClaim: true });
@@ -151,6 +154,30 @@ test("root claim protects native child conversations across bundle refresh and r
   assert.deepEqual(invoke(post, "new-child"), {});
   assert.deepEqual(invoke(pre, "new-child"), {});
   assert.deepEqual(invoke(prompt, "new-root"), injection);
+});
+
+test("failed reads neither queue nor consume the one-shot injection", async t => {
+  const { invoke } = await session(t);
+  for (const error of ["ENOENT", { code: "EACCES" }]) {
+    assert.deepEqual(invoke({ ...post, error }), {});
+    assert.deepEqual(invoke(pre), {});
+  }
+  assert.deepEqual(invoke({ ...post, error: "  " }), {});
+  assert.deepEqual(invoke(pre), injection);
+  assert.deepEqual(invoke(prompt), {});
+});
+
+test("expired bundles cannot inject even before the next pruning pass", async t => {
+  const { file, invoke } = await session(t);
+  const bundle = JSON.parse(await readFile(file, "utf8"));
+  bundle.updatedAt = Date.now() - 15 * 86400000;
+  await writeFile(file, JSON.stringify(bundle));
+  assert.deepEqual(invoke(prompt), {});
+  assert.deepEqual(invoke(post), {});
+  bundle.updatedAt = Date.now();
+  await writeFile(file, JSON.stringify(bundle));
+  assert.deepEqual(invoke(pre), {});
+  assert.deepEqual(invoke(prompt), injection);
 });
 
 test("path exclusions, regex prompts and stale pending rules", async t => {
@@ -172,7 +199,7 @@ test("path exclusions, regex prompts and stale pending rules", async t => {
   await removeSessionOnDemandBundle("../agent", options);
 });
 
-test("interactive launch, host opt-out, live settings and Composer force-on", async t => {
+async function launchFixture(t: TestContext) {
   const { options, local } = await fixture(t);
   const sessions = new ActiveSessions();
   const values = structuredClone(settings);
@@ -180,16 +207,132 @@ test("interactive launch, host opt-out, live settings and Composer force-on", as
     async read() { return { status: "ready" as const, revision: "1", values }; },
     subscribe: () => () => {},
   };
+  const agentProfiles = [{ id: "123", name: "backend", provider: "codex", model: "test-model" }];
   const hook = {
-    paseo: { config: { get: async () => ({ config: { agentProfiles: [
-      { id: "123", name: "backend", provider: "codex", model: "test-model" },
-    ] } }) } },
-  } as unknown as Parameters<typeof handleAgentOpenBefore>[1];
-  const open = (metadata = {}) => handleAgentOpenBefore({
+    paseo: { config: { get: async () => ({ config: { agentProfiles } }) } },
+  } as unknown as Parameters<typeof handleAgentOpenBefore>[1] & Parameters<typeof handlePreviewPolicies>[1];
+  const open = (changes: Partial<Parameters<typeof handleAgentOpenBefore>[0]> = {}) => handleAgentOpenBefore({
     agentId: "agent", provider: "antigravity", cwd: "/", workspaceId: "ws", reason: "create",
-    purpose: "interactive", title: "test", background: false, labels: {}, metadata,
-    env: { EXISTING: "1" }, tools: [], mcpServers: {},
+    purpose: "interactive", title: "test", background: false, labels: {}, metadata: {},
+    env: { EXISTING: "1" }, tools: [], mcpServers: {}, ...changes,
   }, hook, handle, local, options, sessions);
+  const preview = (ignoreLocalOverrides = false) => handlePreviewPolicies({
+    ...context, overrides: {}, ignoreLocalOverrides,
+  }, hook, handle, local, options);
+  const refresh = () => refreshActiveSessionBundles(sessions, handle, local, options);
+  return { options, local, sessions, values, handle, agentProfiles, open, preview, refresh };
+}
+
+test("subagents-only reaches the Paseo child's primary conversation but not native children", async t => {
+  const { values, open, options } = await launchFixture(t);
+  values.policies[0]!.scope.agentRole = "subagents-only";
+  const request = await open({ labels: { "paseo.parent-agent-id": "parent_1" } });
+  const file = request?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  const { pluginDir } = await inspectAgyHookStatus(options);
+  const primary = run(pluginDir, file, { ...prompt, conversationId: "primary" });
+  assert.match(primary.injectSteps[0].systemMessage.systemMessage, /pstack-paseo-routing/);
+  assert.deepEqual(run(pluginDir, file, { ...prompt, conversationId: "child" }), {});
+});
+
+test("first on-demand policy can activate in an already open session", async t => {
+  const { values, open, refresh, options } = await launchFixture(t);
+  values.policies[0]!.enabled = false;
+  const file = await writeSessionOnDemandBundle("agent", [rule], options);
+  await removeSessionOnDemandBundle("agent", options);
+  await writeFile(file + ".root.json", "stale");
+  const request = await open();
+  assert.equal(request?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], file);
+  const { pluginDir, ready } = await inspectAgyHookStatus(options);
+  assert.equal(ready, true);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  await assert.rejects(stat(file + ".root.json"), { code: "ENOENT" });
+  run(pluginDir, file, { hookEventName: "SessionStart", conversationId: "primary" });
+  values.policies[0]!.enabled = true;
+  await refresh();
+  assert.deepEqual(run(pluginDir, file, { ...prompt, conversationId: "child" }), {});
+  assert.ok(run(pluginDir, file, { ...prompt, conversationId: "primary" }).injectSteps);
+  values.enabled = false;
+  await refresh();
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.ok(await stat(file + ".root.json"));
+});
+
+test("removed and config-disabled hooks suppress preview and live delivery", async t => {
+  const { open, preview, refresh, options, local } = await launchFixture(t);
+  const file = (await open())?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  await writeFile(file + ".root.json", "claim");
+  const removed = await handleSyncAgyHook({ action: "remove" }, local, options);
+  assert.equal(removed.ready, false);
+  assert.equal((await preview()).items[0]?.reason, "hook-disabled");
+  assert.equal((await preview(true)).items[0]?.reason, "matched-on-demand");
+  await refresh();
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.equal(await readFile(file + ".root.json", "utf8"), "claim");
+  assert.equal(await open(), undefined);
+  await handleSyncAgyHook({ action: "install" }, local, options);
+  await refresh();
+  assert.ok(await stat(file));
+  await writeFile(path.join(options.geminiConfigDir, "config.json"), JSON.stringify({
+    plugins: { "paseo-agent-policies": { enabled: false } },
+  }));
+  const status = await inspectAgyHookStatus(options);
+  assert.equal(status.installed, true);
+  assert.equal(status.enabledInAgyConfig, false);
+  assert.equal(status.ready, false);
+  assert.equal((await preview()).items[0]?.reason, "hook-disabled");
+  assert.equal((await preview(true)).items[0]?.reason, "hook-disabled");
+  await refresh();
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.equal(await open(), undefined);
+});
+
+test("refresh resolves profiles added after launch", async t => {
+  const { open, values, agentProfiles, refresh } = await launchFixture(t);
+  values.policies[0]!.bindings.profiles.backend = { id: "new", name: "new" };
+  const file = (await open())?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  assert.doesNotMatch(await readFile(file, "utf8"), /codex\/newmodel/);
+  agentProfiles.push({ id: "new", name: "new", provider: "codex", model: "newmodel" });
+  await refresh();
+  assert.match(await readFile(file, "utf8"), /codex\/newmodel/);
+});
+
+test("only Antigravity sessions count toward eviction and eviction removes the bundle", async t => {
+  const { open, sessions, options } = await launchFixture(t);
+  await open();
+  const file = resolveSessionBundlePath("agent", options);
+  assert.ok(await stat(file));
+  await writeFile(file + ".root.json", "claim");
+  for (let i = 0; i < 300; i++) await open({ agentId: `codex-${i}`, provider: "codex" });
+  assert.equal(sessions.contexts.size, 1);
+  assert.ok(sessions.contexts.has("agent"));
+  for (let i = 1; i < 1024; i++) sessions.remember({ ...context, agentId: `agy-${i}` }, []);
+  assert.equal(sessions.contexts.size, 1024);
+  await open({ agentId: "overflow" });
+  assert.equal(sessions.contexts.size, 1024);
+  assert.equal(sessions.contexts.has("agent"), false);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.equal(await readFile(file + ".root.json", "utf8"), "claim");
+});
+
+test("hook setup failure preserves startup and forced policies", async t => {
+  const { open, options, values } = await launchFixture(t);
+  await writeFile(options.geminiConfigDir, "not a directory");
+  values.policies.push({ ...values.policies[0]!, id: "startup", template: "startup text",
+    delivery: { mode: "always", filePatterns: [], promptPatterns: [] } });
+  values.policies.push({ ...values.policies[0]!, id: "forced", template: "forced text" });
+  const log = t.mock.method(console, "error", () => {});
+  const request = await open({ metadata: { [POLICY_OVERRIDES_METADATA_KEY]: { forced: "enable" } } });
+  assert.equal(log.mock.calls[0]?.arguments[0], "[paseo-agent-policies] on-demand hook setup failed:");
+  assert.match(request?.appendSystemPrompt?.[0] ?? "", /startup text/);
+  assert.match(request?.appendSystemPrompt?.[0] ?? "", /forced text/);
+  assert.equal(request?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], undefined);
+});
+
+test("interactive launch, host opt-out, live settings and Composer force-on", async t => {
+  const { options, local, sessions, values, handle, open } = await launchFixture(t);
   const request = await open();
   assert.equal(request?.appendSystemPrompt, undefined);
   assert.equal(request?.env?.EXISTING, "1");
@@ -217,8 +360,8 @@ test("interactive launch, host opt-out, live settings and Composer force-on", as
   const installed = await handleSyncAgyHook({ action: "install" }, local, options);
   assert.equal(installed.autoInstallEffective, true);
   assert.equal(installed.installed, true);
-  const forced = await open({ [POLICY_OVERRIDES_METADATA_KEY]: { [rule.id]: "enable" } });
+  const forced = await open({ metadata: { [POLICY_OVERRIDES_METADATA_KEY]: { [rule.id]: "enable" } } });
   assert.match(forced?.appendSystemPrompt?.[0] ?? "", /edited/);
-  assert.equal(forced?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], undefined);
+  assert.equal(forced?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], file);
   await assert.rejects(stat(file), { code: "ENOENT" });
 });
