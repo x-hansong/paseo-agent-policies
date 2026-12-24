@@ -308,12 +308,22 @@ function findMatchingHostProfile(
 
 const MAX_PROFILE_NOTES_CHARS = 400;
 
+const READONLY_PROFILE_SLOTS = new Set(["monitor", "chore", "reviewer"]);
+
 function formatProfileNotes(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (!collapsed) return null;
   if (collapsed.length <= MAX_PROFILE_NOTES_CHARS) return collapsed;
   return `${collapsed.slice(0, MAX_PROFILE_NOTES_CHARS - 1)}…`;
+}
+
+function hasConflictingWriteNotesOnReadonlySlot(slotName: string, notes: string): boolean {
+  return (
+    READONLY_PROFILE_SLOTS.has(slotName.toLowerCase()) &&
+    /(?:写代码|实现与合并|合并候选分支)/.test(notes) &&
+    !/只读/.test(notes)
+  );
 }
 
 export function resolveProfileSlot(
@@ -330,7 +340,7 @@ export function resolveProfileSlot(
       matchedName: null,
       providerSpec: null,
       renderedText: [
-        `- 未固定绑定特定 Profile（槽位 \`${slotName}\`）：请先调用一次 Paseo \`list_profiles\` 选择最适合该任务的轻量/执行 Profile 并按其配置展开到 \`create_agent\`（若未配置合适 Profile，则复用当前可用 Provider），保持 \`notifyOnFinish: true\`。`,
+        `- 未固定绑定特定 Profile（槽位 \`${slotName}\`）：请先调用一次 Paseo \`list_profiles\` 选择最适合该任务的轻量/执行 Profile 并按其配置展开到 \`create_agent\`（若未配置合适 Profile，则复用当前可用 Provider），保持默认附着订阅（\`subscribe: true\`）。`,
       ].join("\n"),
     };
   }
@@ -341,7 +351,7 @@ export function resolveProfileSlot(
       matchedName: null,
       providerSpec: null,
       renderedText: [
-        `- 原绑定 Profile「${match.requestedLabel}」在当前主机不存在：请调用一次 Paseo \`list_profiles\` 选择职责最接近的可用 Profile 展开到 \`create_agent\`（并顺带告知用户发生了回退），保持 \`notifyOnFinish: true\`。`,
+        `- 原绑定 Profile「${match.requestedLabel}」在当前主机不存在：请调用一次 Paseo \`list_profiles\` 选择职责最接近的可用 Profile 展开到 \`create_agent\`（并顺带告知用户发生了回退），保持默认附着订阅（\`subscribe: true\`）。`,
       ].join("\n"),
     };
   }
@@ -367,19 +377,18 @@ export function resolveProfileSlot(
     title: "<简短任务标题>",
     provider: providerSpec,
     ...(Object.keys(settingsObj).length > 0 ? { settings: settingsObj } : {}),
-    notifyOnFinish: true,
     initialPrompt: "<任务指令或规格文件路径>",
   };
   const lines = [
-    `- 已绑定 Paseo Profile「${p.name}」（服务端已预解析，**直接按以下 JSON 对象字段调用 \`create_agent\`，无需再调 \`list_profiles\`；注意 \`settings\` 必须为 JSON Object 严禁传字符串**）：`,
+    `- 已绑定 Paseo Profile「${p.name}」（服务端已预解析，**直接按以下 JSON 对象调用 \`create_agent\`，无需再调 \`list_profiles\`；\`settings\` 传 JSON 对象**）：`,
     `  - 参数模板：\`${JSON.stringify(callTemplate)}\``,
   ];
   const readiness = profileReadiness(p, providerSpec, providerReadiness);
   if (readiness.status === "unready") {
-    lines.push(`  - ⚠️ **前置不可用告警**：当前主机该 Profile 暂未就绪（${readiness.reason}）。**严禁直接构造长提示词调用 \`create_agent\`**，请先告知用户登录/启用或按策略请求授权回退。`);
+    lines.push(`  - ⚠️ **前置不可用告警**：当前主机该 Profile 暂未就绪（${readiness.reason}）。请先告知用户登录/启用或请求授权回退，暂勿调用 \`create_agent\`。`);
   }
   const profileNotes = formatProfileNotes(p.notes);
-  if (profileNotes) {
+  if (profileNotes && !hasConflictingWriteNotesOnReadonlySlot(slotName, profileNotes)) {
     lines.push(`  - 角色说明：${profileNotes}`);
   }
 

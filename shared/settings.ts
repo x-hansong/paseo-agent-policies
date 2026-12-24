@@ -87,36 +87,35 @@ export const DEFAULT_DELEGATED_SCENES = [
   "- Dataphin / ODPS / 大数据 SQL 与补数据提交后的异步执行监控与结果等待",
   "- 远端 GPU / Colab / 模型训练 / 视频渲染或长耗时批处理脚本的进度守候与日志盯梢",
   "- CI / GitHub Actions / 镜像构建与部署流水线的完成等待",
-  "- 任何预计耗时超过 2–3 分钟的外部执行或等待（含远端 GPU / Colab / SSH 任务、长链路构建，以及并行开启的第 2/3 路任务或试错重跑）",
 ].join("\n");
 
 export const DEFAULT_MONITOR_CONSTRAINTS = [
-  "- 监控子 Agent 仅负责只读状态查询、日志轮询与终态结果汇总，严禁修改主工作区业务源码或执行破坏性 Git 操作。",
-  "- **远端后台化后立即逐路分派**：先在远端后台启动拿到任务标识（ID / PID / 日志路径）再立即委派监控，或将提交与轮询一并交给监控子 Agent；多路并行远端任务（如同时开多台 GPU 实例）须逐路各派独立监控子 Agent 并行跟踪，不以 `run_command` 挂等超过 2–3 分钟的远端执行。",
-  "- **按 ETA 设首轮等待、分档间隔与超 ETA 退避（禁止一刀切高频轮询）**：主 Agent 必须在 `initialPrompt` 中给出预估耗时（ETA）与首轮等待时长；确认任务已正常启动后，**先等待预估耗时的 50%–70%** 再做首次状态检查，后续按总耗时分档轮询：短任务（2–15 分钟）每 2–3 分钟；中等任务（15–60 分钟）每 5–10 分钟；长任务（1–3 小时+，如多日补数据/训练）每 10–15 分钟，仅在临近完成时适当加密。若**超过初始 ETA 仍未进入终态**（如分配到慢速节点或队列排队），自动把轮询间隔升一档降频（如 2 分钟 → 5 分钟、5 分钟 → 10 分钟），避免固定短间隔干耗。",
-  "- **按运行时选等待方式且严禁切后台早退（减少 LLM 唤醒与空转）**：若监控子 Agent 具备**原生可打断等待工具**（如 Codex 的 `clock.sleep`），优先采用「`clock.sleep(等待毫秒)` → 单次只读查询」循环，避免把长耗时 `sleep` 塞进单条 shell 循环导致每 60 秒一次 `write_stdin` 空轮询；仅在无原生等待工具时才回退到单条本地同步循环脚本。无论哪种方式，监控子 Agent **严禁**切后台早退（必须在本回合守到全部终态、失败或超时后再结束以触发 `notifyOnFinish`）；若主动调用 `send_agent_prompt` 严禁传入 `activeTurnBehavior: \"interrupt\"`。",
+  "- **只读守候**：监控子 Agent 仅执行只读状态查询、日志轮询与终态汇总，保持主工作区源码与 Git 状态不变。",
+  "- **远端后台化后逐路分派**：先在远端后台启动拿到任务标识（ID / PID / 日志路径）再立即派发监控（或将提交与轮询一并交给监控子 Agent）；多路并行远端任务逐路各派独立监控子 Agent 并行跟踪。",
+  "- **按 ETA 分档轮询与超 ETA 退避**：在 `initialPrompt` 中给出预估耗时（ETA）与首轮等待时长；启动确认后**先等待 ETA 的 50%–70%** 再做首次检查，后续按总耗时分档（2–15 分钟每 2–3 分钟；15–60 分钟每 5–10 分钟；1 小时以上每 10–15 分钟），超过初始 ETA 未收敛则自动升一档降频。",
+  "- **优先原生等待并守到终态**：具备原生等待工具（如 Codex `clock.sleep`）时采用「`clock.sleep` → 单次只读查询」循环，无原生工具时回退到同步循环脚本；子 Agent 在本回合守到终态、失败或超时后再结束以触发附着订阅回调；调用 `send_agent_prompt` 时使用队列投递（不传 `activeTurnBehavior: \"interrupt\"`）。",
 ].join("\n");
 
 export const DEFAULT_MONITOR_TEMPLATE = `### 耗时等待与外部监控防打断委托策略
 
-为避免长耗时等待占用当前回合导致用户后续发消息触发取消（\`session/cancel\`），请严格按以下**正反双向分流规则**执行：
+为避免外部长等待占用当前回合触发取消（\`session/cancel\`），按以下边界分流：
 
-#### 1. 保留给原生工具的场景（严禁被本策略拦截）
-- **快速多文件并发检索、代码阅读与轻量调研**：继续正常使用内置 \`invoke_subagent\` 或 \`run_workflow\`（编码实现或独立审查若命中专属委托策略，按对应策略执行）。
-- **秒级或短时间可直接返回的常规命令**（单次测试、构建检查、文件处理、Git 状态查询等）：继续直接使用 \`run_command\`。
-- **需要持续常驻的本地服务**（如 dev server、watcher、tunnel）：继续使用 \`IsDaemon: true\` 或 Paseo workspace script。
+#### 1. 保留给当前主会话原生工具的场景
+- **快速多文件并发检索、代码阅读与轻量调研**：使用内置 \`invoke_subagent\` 或 \`run_workflow\`（编码实现或独立审查命中专属策略时按对应策略执行）。
+- **秒级或短时间返回的常规命令**（单测、构建检查、Git 状态查询等）：直接使用 \`run_command\`。
+- **持续常驻的本地服务**（dev server、watcher、tunnel）：使用 \`IsDaemon: true\` 或 Paseo workspace script。
 
-#### 2. 必须委托给独立 Paseo 子 Agent 的外部耗时执行与等待场景
-凡预计耗时超过 2–3 分钟的外部执行或等待（含多路并行与试错重跑），按以下场景触发本规则：
+#### 2. 委派给独立 Paseo 子 Agent 的外部长耗时场景
+预计耗时超过 2–3 分钟的外部执行或等待（含多路并行与试错重跑），按以下场景委派：
 {{var:delegated_scenes}}
 
-#### 3. 触发委托时的强制三步契约
-1. **启动独立 Paseo 监控子 Agent**：调用 Paseo \`create_agent\` 工具（不要使用内置 \`invoke_subagent\` 挂起当前会话），配置如下：
+#### 3. 委派执行契约
+1. **启动独立 Paseo 监控子 Agent**：调用 Paseo \`create_agent\`（保持附着订阅，默认 \`subscribe: true\`）：
    {{profile:monitor}}
-   在 \`initialPrompt\` 中向监控子 Agent 明确交代：监控目标标识（ID / PID / 日志路径 / URL）、**预估耗时（ETA）与首轮等待时长**、分档轮询间隔与超 ETA 退避、最大超时上限、等待方式（具备 \`clock.sleep\` 等原生可打断等待工具时优先使用，严禁切后台早退）、成功或失败终态判定标准，以及最终回报摘要格式。
-2. **附加执行约束**：
+   在 \`initialPrompt\` 中写明监控目标标识（ID / PID / 日志路径 / URL）、**预估耗时（ETA）与首轮等待时长**、分档轮询间隔与超 ETA 退避、最大超时上限、等待方式与终态汇报格式。
+2. **执行约束**：
 {{var:extra_constraints}}
-3. **主会话零挂起并立即结束回合**：全部监控子 Agent 派发完成后，确保本会话无未结束的等待或后台长任务，简要告知用户已派发清单后**直接结束当前回合（\`end_turn\`）**，等待子 Agent 完成后通过 Paseo 队列自动回报（留挂长任务会锁死 \`running\` 态并阻塞其他子 Agent 回调）。`;
+3. **主会话零挂起收口**：全部监控子 Agent 派发完成后，确认本会话无未结束的后台长任务，简要告知用户已派发清单后**立即结束当前回合（\`end_turn\`）**，被动等待回调。`;
 
 export const DEFAULT_MONITOR_DELEGATION_POLICY: PolicyRule = {
   id: "delegate-long-monitors",
@@ -315,7 +314,7 @@ export const DEFAULT_PSTACK_ROUTING_POLICY: PolicyRule = {
 {{profile:reviewer}}
 独立执行用：
 {{profile:worker}}
-所有 Paseo 委派设置 notifyOnFinish: true，被动等待回报，禁止轮询。
+所有 Paseo 委派保持附着订阅（默认 subscribe: true），被动等待回报，无需轮询。
 3. 单模型家族轻量技能 how、why、no-comments、recall、reflect、setup-pstack 和轻量 swarm 仅用原生 invoke_subagent。
 4. 规格超过 30 行时写入子会话可读的文件，initialPrompt 仅给出文件路径和简短任务说明。工作区有未提交改动时，先经用户确认提交基线再分叉；同一文件只允许一个写入者。
 5. Gemini 主会话已交叉验收非 Gemini 后端实现时，跳过重复的同模型审查。验收并合入后归档已完成的临时子会话和工作树。

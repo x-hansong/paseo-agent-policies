@@ -97,7 +97,8 @@ test("default monitor delegation policy matches Antigravity root session and pre
   assert.match(result.injectedPrompt, /50%–70%/);
   assert.match(result.injectedPrompt, /clock\.sleep/);
   assert.match(result.injectedPrompt, /超过初始 ETA/);
-  assert.match(result.injectedPrompt, /严禁\*\*切后台早退/);
+  assert.match(result.injectedPrompt, /在本回合守到终态/);
+  assert.doesNotMatch(result.injectedPrompt, /notifyOnFinish/);
 });
 
 test("root-only guard prevents recursive injection into delegated Paseo subagents", () => {
@@ -176,9 +177,26 @@ test("create_agent template embeds structured settings and prioritizes specific 
   assert.equal(call.settings.features.fast_mode, true);
   assert.equal(call.title, "<简短任务标题>");
   assert.equal(call.provider, "Pi/Vendor/Model");
-  assert.equal(call.notifyOnFinish, true);
+  assert.equal("notifyOnFinish" in call, false);
   assert.match(slot.renderedText, /model offline/);
   assert.doesNotMatch(slot.renderedText, /vendor offline|base offline/);
+
+  const conflictingWriteProfile = {
+    ...profile,
+    notes: "实现与合并：按票据或明确规格写代码、修审查问题、合并候选分支。",
+  };
+  const choreSlot = resolveProfileSlot(
+    { id: conflictingWriteProfile.id, name: conflictingWriteProfile.name },
+    "chore",
+    [conflictingWriteProfile],
+  );
+  assert.doesNotMatch(choreSlot.renderedText, /角色说明：/);
+  const backendSlot = resolveProfileSlot(
+    { id: conflictingWriteProfile.id, name: conflictingWriteProfile.name },
+    "backend",
+    [conflictingWriteProfile],
+  );
+  assert.match(backendSlot.renderedText, /角色说明：实现与合并/);
 });
 
 test("server-side Profile resolution supports exact ID and cross-host Fleet Sync name fallback", () => {
