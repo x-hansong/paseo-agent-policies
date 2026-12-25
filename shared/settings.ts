@@ -115,7 +115,7 @@ export const DEFAULT_MONITOR_TEMPLATE = `### 耗时等待与外部监控防打�
    在 \`initialPrompt\` 中写明监控目标标识（ID / PID / 日志路径 / URL）、**预估耗时（ETA）与首轮等待时长**、分档轮询间隔与超 ETA 退避、最大超时上限、等待方式与终态汇报格式。
 2. **执行约束**：
 {{var:extra_constraints}}
-3. **主会话零挂起收口**：全部监控子 Agent 派发完成后，确认本会话无未结束的后台长任务，简要告知用户已派发清单后**立即结束当前回合（\`end_turn\`）**，被动等待回调。`;
+3. **主会话零挂起收口与单轨互斥**：一旦本轮调用了 Paseo \`create_agent\`（默认 \`subscribe: true\`），本轮禁止再调用原生 \`invoke_subagent\`、\`swarm(add)\`、\`run_workflow\` 或遗留未结束的后台长任务；多路并行重活全走 Paseo \`create_agent\`，全部派发完成后简要告知用户已派发清单并**立即结束当前回合（\`end_turn\`）**，被动等待回调。`;
 
 export const DEFAULT_MONITOR_DELEGATION_POLICY: PolicyRule = {
   id: "delegate-long-monitors",
@@ -310,12 +310,12 @@ export const DEFAULT_PSTACK_ROUTING_POLICY: PolicyRule = {
 {{profile:backend}}
 涉及并发、状态机、存储或协议时改用：
 {{profile:backend_high}}
-2. interrogate、arena（含 Phase C 交叉评判）及高风险变更的 thermos 使用原生 Gemini invoke_subagent 与不同模型的 Paseo 角色配对。审查与交叉评判用：
+2. interrogate、arena（含 Phase C 交叉评判）及高风险变更的 thermos 的跨厂商并行配对统一全走 Paseo create_agent（例如 Paseo Antigravity 子 Agent 与不同模型的 Paseo 角色并行，严禁同轮混用原生 invoke_subagent 与 Paseo create_agent）。审查与交叉评判用：
 {{profile:reviewer}}
 独立执行用：
 {{profile:worker}}
-所有 Paseo 委派保持附着订阅（默认 subscribe: true），被动等待回报，无需轮询。
-3. 单模型家族轻量技能 how、why、no-comments、recall、reflect、setup-pstack 和轻量 swarm 仅用原生 invoke_subagent。
+所有 Paseo 委派保持附着订阅（默认 subscribe: true），派发完立即结束当前回合（end_turn）被动等待回报，无需轮询。
+3. 单模型家族轻量技能 how、why、no-comments、recall、reflect、setup-pstack 和轻量只读调研仅在不调用 Paseo create_agent 的纯原生回合中使用原生 invoke_subagent。
 4. 规格超过 30 行时写入子会话可读的文件，initialPrompt 仅给出文件路径和简短任务说明。工作区有未提交改动时，先经用户确认提交基线再分叉；同一文件只允许一个写入者。
 5. Gemini 主会话已交叉验收非 Gemini 后端实现时，跳过重复的同模型审查。验收并合入后归档已完成的临时子会话和工作树。
 6. {{var:extra_notes}}`,

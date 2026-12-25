@@ -91,7 +91,7 @@ test("companion installs idempotently, validates strictly and removes cleanly", 
   const dir = await ensureAgyHookInstalled(options);
   assert.deepEqual(await inspectAgyHookStatus(options), {
     enabledInAgyConfig: true, ready: true,
-    pluginDir: dir, installed: true, version: "0.5.2", autoInstallEffective: true, geminiConfigExists: true,
+    pluginDir: dir, installed: true, version: "0.5.4", autoInstallEffective: true, geminiConfigExists: true,
   });
   const files = ["plugin.json", "hooks.json", "hook.mjs"].map(name => path.join(dir, name));
   for (const file of files) await utimes(file, 1, 1);
@@ -504,4 +504,67 @@ test("interactive launch, host opt-out, live settings and Composer force-on", as
   assert.match(forced?.appendSystemPrompt?.[0] ?? "", /edited/);
   assert.equal(forced?.env?.[AGY_SESSION_BUNDLE_ENV_VAR], file);
   await assert.rejects(stat(file), { code: "ENOENT" });
+});
+
+test("PreToolUse guard blocks mixing Paseo create_agent with native async tools in the same turn", async t => {
+  const { invoke } = await session(t);
+  const preTool = (name: string, args: Record<string, unknown> = {}, id = "t1") =>
+    invoke({ hookEventName: "PreToolUse", toolCall: { id, name, args } });
+  const postTool = (name: string, args: Record<string, unknown> = {}, id = "t1", error?: unknown) =>
+    invoke({ hookEventName: "PostToolUse", toolCall: { id, name, args }, ...(error !== undefined ? { error } : {}) });
+
+  // New turn -> call Paseo create_agent via call_mcp_tool -> blocks invoke_subagent, run_workflow, swarm(add)
+  assert.deepEqual(invoke({ hookEventName: "PreInvocation", invocationNum: 0 }), {});
+  assert.deepEqual(preTool("call_mcp_tool", { ServerName: "paseo", ToolName: "create_agent", Arguments: { title: "worker" } }, "c1"), {});
+  assert.deepEqual(postTool("call_mcp_tool", { ServerName: "paseo", ToolName: "create_agent", Arguments: { title: "worker" } }, "c1"), {});
+  assert.equal(preTool("invoke_subagent", { TypeName: "self" }, "s1").decision, "deny");
+  assert.equal(preTool("run_workflow", { Script: "" }, "w1").decision, "deny");
+  assert.equal(preTool("swarm", { action: "add", name: "a" }, "sw1").decision, "deny");
+  // Non-launching swarm action stays allowed
+  assert.deepEqual(preTool("swarm", { action: "status" }, "sw2"), {});
+  // Still blocked on later invocation within the same turn
+  assert.deepEqual(invoke({ hookEventName: "PreInvocation", invocationNum: 1 }), {});
+  assert.equal(preTool("invoke_subagent", { TypeName: "self" }, "s2").decision, "deny");
+  // Native child conversations are not blocked by parent's guard
+  assert.deepEqual(invoke({ hookEventName: "PreToolUse", toolCall: { id: "ch1", name: "invoke_subagent", args: {} } }, "child"), {});
+
+  // Turn ends (Stop with fullyIdle=true) -> next turn is clean
+  assert.deepEqual(invoke({ hookEventName: "Stop", fullyIdle: true, terminationReason: "NO_TOOL_CALL" }), {});
+  assert.deepEqual(preTool("invoke_subagent", { TypeName: "research" }, "s3"), {});
+  // Parallel mix in the same invocation (invoke_subagent first, then create_agent) is denied
+  assert.equal(
+    preTool("call_mcp_tool", { ServerName: "paseo", ToolName: "tool_call", Arguments: JSON.stringify({ name: "create_agent", arguments: "{}" }) }, "c2").decision,
+    "deny",
+  );
+  // Earlier invocation's research returned -> later invocation calling create_agent is allowed
+  assert.deepEqual(invoke({ hookEventName: "PreInvocation", invocationNum: 1 }), {});
+  assert.deepEqual(preTool("mcp_paseo_tool_call", { name: "create_agent", arguments: { title: "impl" } }, "c3"), {});
+  // Failed create_agent rolls back the turn lock so native fallback works
+  assert.deepEqual(postTool("mcp_paseo_tool_call", { name: "create_agent", arguments: { title: "impl" } }, "c3", "schema error"), {});
+  assert.deepEqual(preTool("invoke_subagent", { TypeName: "research" }, "s4"), {});
+
+  // Next turn resets via PreInvocation(invocationNum: 0); subscribe: false does not lock the turn
+  assert.deepEqual(invoke({ hookEventName: "PreInvocation", invocationNum: 0 }), {});
+  assert.deepEqual(preTool("mcp_paseo_create_agent", { title: "fire-and-forget", subscribe: false }, "c4"), {});
+  assert.deepEqual(preTool("invoke_subagent", { TypeName: "research" }, "s5"), {});
+});
+
+test("PreToolUse turn guard works in always-only sessions and disables when master switch is off", async t => {
+  const { open, refresh, values, options } = await launchFixture(t);
+  values.policies[0]!.delivery = { mode: "always", filePatterns: [], promptPatterns: [] };
+  const request = await open();
+  const file = request?.env?.[AGY_SESSION_BUNDLE_ENV_VAR];
+  assert.ok(file);
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  const { pluginDir } = await inspectAgyHookStatus(options);
+  const call = (payload: object) => run(pluginDir, file, { conversationId: "root", ...payload });
+
+  assert.deepEqual(call({ hookEventName: "SessionStart" }), {});
+  assert.deepEqual(call({ hookEventName: "PreToolUse", toolCall: { id: "c1", name: "mcp_paseo_create_agent", args: { title: "a" } } }), {});
+  assert.equal(call({ hookEventName: "PreToolUse", toolCall: { id: "s1", name: "invoke_subagent", args: {} } }).decision, "deny");
+
+  // Disabling master switch turns off the guard cleanly
+  values.enabled = false;
+  await refresh();
+  assert.deepEqual(call({ hookEventName: "PreToolUse", toolCall: { id: "s2", name: "invoke_subagent", args: {} } }), {});
 });

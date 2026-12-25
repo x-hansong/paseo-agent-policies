@@ -6,7 +6,7 @@ import { z } from "zod";
 import { AGY_SESSION_BUNDLE_ENV_VAR, type AgyHookStatus, sessionPolicyOverridesMapSchema } from "../shared/contracts.ts";
 import type { OnDemandCompiledRule } from "./engine.ts";
 
-export const AGY_HOOK_PLUGIN_VERSION = "0.5.2";
+export const AGY_HOOK_PLUGIN_VERSION = "0.5.4";
 const pluginName = "paseo-agent-policies";
 
 export interface AgyHookOptions {
@@ -99,13 +99,88 @@ function read(file) {
 
 const MAX_BUNDLE_AGE_MS = 14 * 86400000;
 
+function readFresh(file) {
+  if (!fs.existsSync(file)) return null;
+  const data = read(file);
+  if (typeof data?.updatedAt === "number" && Date.now() - data.updatedAt > MAX_BUNDLE_AGE_MS) return null;
+  return data;
+}
+
+function asObject(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return null;
+}
+
+function hasToolError(error) {
+  return typeof error === "string" ? error.trim().length > 0 : Boolean(error);
+}
+
+function isSubscribedPaseoCreateAgent(toolCall) {
+  const name = typeof toolCall?.name === "string" ? toolCall.name : "";
+  const args = asObject(toolCall?.args) ?? {};
+  let toolArgs = null;
+  if (name === "mcp_paseo_create_agent" || name === "create_agent") {
+    toolArgs = args;
+  } else if (name === "mcp_paseo_tool_call") {
+    if (args.name !== "create_agent") return false;
+    toolArgs = asObject(args.arguments) ?? {};
+  } else if (name === "call_mcp_tool") {
+    const server = args.ServerName ?? args.serverName;
+    const tool = args.ToolName ?? args.toolName;
+    if (server !== "paseo") return false;
+    const inner = asObject(args.Arguments ?? args.arguments) ?? {};
+    if (tool === "create_agent") {
+      toolArgs = inner;
+    } else if (tool === "tool_call" && inner.name === "create_agent") {
+      toolArgs = asObject(inner.arguments) ?? {};
+    } else {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  return toolArgs?.subscribe !== false;
+}
+
+function isNativeAsyncTool(toolCall) {
+  const name = typeof toolCall?.name === "string" ? toolCall.name : "";
+  if (name === "invoke_subagent" || name === "run_workflow") return true;
+  if (name === "swarm") {
+    const args = asObject(toolCall?.args);
+    return args?.action === "add";
+  }
+  return false;
+}
+
+function defaultTurnGuard() {
+  return { invocationNum: 0, paseoCallIds: [], nativeAsyncInvocationNum: null };
+}
+
+function normalizeTurnGuard(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaultTurnGuard();
+  return {
+    invocationNum: typeof raw.invocationNum === "number" && Number.isFinite(raw.invocationNum) ? raw.invocationNum : 0,
+    paseoCallIds: Array.isArray(raw.paseoCallIds) ? raw.paseoCallIds.filter(v => typeof v === "string") : [],
+    nativeAsyncInvocationNum: typeof raw.nativeAsyncInvocationNum === "number" && Number.isFinite(raw.nativeAsyncInvocationNum)
+      ? raw.nativeAsyncInvocationNum
+      : null,
+  };
+}
+
 function run(sessionFile, payload) {
   const { conversationId, artifactDirectoryPath, hookEventName, toolCall, lastUserInput } = payload;
   if (!conversationId) return {};
+  const metaFile = sessionFile.replace(/\.json$/, ".meta.json");
   // Claim the primary conversation even before the first policy is enabled.
   if (hookEventName === "SessionStart") {
     fs.mkdirSync(path.dirname(sessionFile), { recursive: true, mode: 0o700 });
-  } else if (!fs.existsSync(sessionFile)) return {};
+  } else if (!fs.existsSync(sessionFile) && !fs.existsSync(metaFile)) return {};
   const claim = sessionFile + ".root.json";
   let rootConversationId = conversationId;
   try {
@@ -115,9 +190,16 @@ function run(sessionFile, payload) {
     rootConversationId = read(claim).rootConversationId;
   }
   const child = Boolean(rootConversationId && rootConversationId !== conversationId);
-  if (hookEventName !== "PostToolUse" && hookEventName !== "PreInvocation") return {};
-  const bundle = read(sessionFile);
-  if (typeof bundle.updatedAt === "number" && Date.now() - bundle.updatedAt > MAX_BUNDLE_AGE_MS) return {};
+  if (
+    hookEventName !== "PreToolUse" &&
+    hookEventName !== "PostToolUse" &&
+    hookEventName !== "PreInvocation" &&
+    hookEventName !== "Stop"
+  ) return {};
+  const bundle = readFresh(sessionFile);
+  const meta = readFresh(metaFile);
+  if (!bundle && !meta) return {};
+  const turnGuardActive = !child && Boolean(bundle || meta?.turnGuardEnabled !== false);
   const stateFile = artifactDirectoryPath
     ? path.join(artifactDirectoryPath, "scratch", ".paseo-agent-policies-state.json")
     : path.join(path.dirname(sessionFile), "conv-state",
@@ -127,27 +209,99 @@ function run(sessionFile, payload) {
   const current = state?.conversationId === conversationId ? state : null;
   const injected = new Set(current?.injectedIds);
   const pending = new Set(current?.pendingIds);
+  let turnGuard = normalizeTurnGuard(current?.turnGuard);
   function save() {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
     const temp = stateFile + "." + randomUUID() + ".tmp";
-    const data = { conversationId, injectedIds: [...injected], pendingIds: [...pending] };
+    const data = { conversationId, injectedIds: [...injected], pendingIds: [...pending], turnGuard };
     fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
     fs.renameSync(temp, stateFile);
   }
-  // Paseo already filtered roles. Only "all" propagates to native children.
-  const eligible = bundle.rules.filter(rule => !injected.has(rule.id) &&
-    (rule.agentRole === "all" || !child));
-  if (hookEventName === "PostToolUse") {
-    if (typeof payload.error === "string" ? payload.error.trim().length > 0 : Boolean(payload.error)) return {};
-    const args = toolCall?.args;
-    const target = ["Path", "AbsolutePath", "File", "file_path", "path", "TargetFile"]
-      .map(key => args?.[key]).find(value => typeof value === "string" && value.trim());
-    const before = pending.size;
-    for (const rule of eligible) {
-      if (matchesFile(rule.filePatterns, target)) pending.add(rule.id);
+  if (hookEventName === "Stop") {
+    if (turnGuardActive && payload.fullyIdle !== false &&
+        (turnGuard.paseoCallIds.length > 0 || turnGuard.nativeAsyncInvocationNum !== null || turnGuard.invocationNum !== 0)) {
+      turnGuard = defaultTurnGuard();
+      save();
     }
-    if (pending.size !== before) save();
     return {};
+  }
+  if (hookEventName === "PreToolUse") {
+    if (!turnGuardActive) return {};
+    if (isNativeAsyncTool(toolCall)) {
+      if (turnGuard.paseoCallIds.length > 0) {
+        return {
+          decision: "deny",
+          reason: "当前回合已派发 Paseo 子 Agent（create_agent，默认 subscribe: true）。同轮再调用原生 invoke_subagent / swarm(add) / run_workflow 会锁住 agy ACP turn 无法 end_turn，导致 Paseo 子 Agent 完成通知滞留队列。请改用 Paseo create_agent 派发并行任务，或先结束当前回合（end_turn）等待回调。",
+        };
+      }
+      if (turnGuard.nativeAsyncInvocationNum !== turnGuard.invocationNum) {
+        turnGuard.nativeAsyncInvocationNum = turnGuard.invocationNum;
+        save();
+      }
+      return {};
+    }
+    if (isSubscribedPaseoCreateAgent(toolCall)) {
+      if (turnGuard.nativeAsyncInvocationNum !== null && turnGuard.nativeAsyncInvocationNum === turnGuard.invocationNum) {
+        return {
+          decision: "deny",
+          reason: "当前模型调用批次已启动原生子 Agent（invoke_subagent / swarm / run_workflow），禁止同轮并行混派 Paseo create_agent（原生子 Agent 会锁住 ACP turn 阻塞 Paseo 完成回调）。请等待原生子 Agent 返回后再派发，或改用全 Paseo create_agent 并行方案。",
+        };
+      }
+      const callId = typeof toolCall?.id === "string" && toolCall.id ? toolCall.id : "call_" + turnGuard.paseoCallIds.length;
+      if (!turnGuard.paseoCallIds.includes(callId)) {
+        turnGuard.paseoCallIds.push(callId);
+        save();
+      }
+      return {};
+    }
+    return {};
+  }
+  // Paseo already filtered roles. Only "all" propagates to native children.
+  const eligible = bundle
+    ? bundle.rules.filter(rule => !injected.has(rule.id) && (rule.agentRole === "all" || !child))
+    : [];
+  if (hookEventName === "PostToolUse") {
+    let dirty = false;
+    if (turnGuardActive && hasToolError(payload.error)) {
+      if (isSubscribedPaseoCreateAgent(toolCall) && typeof toolCall?.id === "string" && toolCall.id) {
+        const beforeLen = turnGuard.paseoCallIds.length;
+        turnGuard.paseoCallIds = turnGuard.paseoCallIds.filter(id => id !== toolCall.id);
+        if (turnGuard.paseoCallIds.length !== beforeLen) dirty = true;
+      } else if (isNativeAsyncTool(toolCall) && turnGuard.nativeAsyncInvocationNum === turnGuard.invocationNum) {
+        turnGuard.nativeAsyncInvocationNum = null;
+        dirty = true;
+      }
+    }
+    if (!hasToolError(payload.error) && eligible.length) {
+      const toolName = typeof toolCall?.name === "string" ? toolCall.name : "";
+      if (!toolName || /^(?:read_file|view_file|view_file_outline|view_code_item)$/.test(toolName)) {
+        const args = toolCall?.args;
+        const target = ["Path", "AbsolutePath", "File", "file_path", "path", "TargetFile"]
+          .map(key => args?.[key]).find(value => typeof value === "string" && value.trim());
+        const before = pending.size;
+        for (const rule of eligible) {
+          if (matchesFile(rule.filePatterns, target)) pending.add(rule.id);
+        }
+        if (pending.size !== before) dirty = true;
+      }
+    }
+    if (dirty) save();
+    return {};
+  }
+  let guardDirty = false;
+  if (turnGuardActive) {
+    const invNum = typeof payload.invocationNum === "number" && Number.isFinite(payload.invocationNum)
+      ? payload.invocationNum
+      : 0;
+    if (invNum === 0) {
+      if (turnGuard.paseoCallIds.length > 0 || turnGuard.nativeAsyncInvocationNum !== null || turnGuard.invocationNum !== 0) {
+        turnGuard = defaultTurnGuard();
+        guardDirty = true;
+      }
+    } else if (turnGuard.invocationNum !== invNum) {
+      turnGuard.invocationNum = invNum;
+      guardDirty = true;
+    }
   }
   const checkPrompt = (payload.invocationNum ?? 0) === 0 &&
     typeof lastUserInput === "string" && lastUserInput.trim().length > 0;
@@ -159,7 +313,7 @@ function run(sessionFile, payload) {
       blocks.push(rule.renderedBlock);
     }
   }
-  if (blocks.length || pending.size) {
+  if (blocks.length || pending.size || guardDirty) {
     pending.clear();
     save();
   }
@@ -190,11 +344,14 @@ function pluginFiles(options: AgyHookOptions) {
     description: "Managed by Paseo Agent Policies for on-demand lifecycle hook injection.",
   };
   const command = { type: "command", command: hookCommand(options.nodeExecPath ?? process.execPath), timeout: 5 };
+  const delegationTools = "invoke_subagent|run_workflow|swarm|call_mcp_tool|mcp_paseo_create_agent|mcp_paseo_tool_call|create_agent";
   const hooks = {
     "paseo-agent-policies-on-demand": {
       SessionStart: [command],
-      PostToolUse: [{ matcher: "read_file|view_file|view_file_outline|view_code_item", hooks: [command] }],
+      PreToolUse: [{ matcher: delegationTools, hooks: [command] }],
+      PostToolUse: [{ matcher: `read_file|view_file|view_file_outline|view_code_item|${delegationTools}`, hooks: [command] }],
       PreInvocation: [command],
+      Stop: [command],
     },
   };
   return {
@@ -279,6 +436,7 @@ const sessionMetaSchema = sessionIdentity.extend({
   overrides: sessionPolicyOverridesMapSchema.optional(),
   hookLoadedAtOpen: z.boolean(),
   startupAlwaysIds: z.array(z.string()),
+  turnGuardEnabled: z.boolean().optional(),
 });
 
 export interface PersistedSessionMeta extends z.output<typeof sessionMetaSchema> {}

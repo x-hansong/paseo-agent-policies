@@ -208,6 +208,7 @@ function isAgyHookAvailableForHost(status: AgyHookStatus) {
 export interface TrackedActiveSession extends PolicyEvaluationContext {
   hookLoadedAtOpen: boolean;
   startupAlwaysIds: string[];
+  turnGuardEnabled?: boolean;
 }
 
 function publishRuntimeMetadata(
@@ -254,7 +255,7 @@ export class ActiveSessions {
   remember(
     session: PolicyEvaluationContext,
     profiles: HostAgentProfile[],
-    options: { hookLoadedAtOpen?: boolean; startupAlwaysIds?: string[] } = {},
+    options: { hookLoadedAtOpen?: boolean; startupAlwaysIds?: string[]; turnGuardEnabled?: boolean } = {},
   ): string | undefined {
     if (!isAntigravityProvider(session.provider)) return;
     this.profiles = profiles;
@@ -263,6 +264,7 @@ export class ActiveSessions {
       ...session,
       hookLoadedAtOpen: options.hookLoadedAtOpen ?? true,
       startupAlwaysIds: options.startupAlwaysIds ?? [],
+      ...(options.turnGuardEnabled !== undefined ? { turnGuardEnabled: options.turnGuardEnabled } : {}),
     });
     if (this.contexts.size > 1024) {
       const oldest = this.contexts.keys().next();
@@ -397,6 +399,7 @@ export async function refreshActiveSessionBundles(
       }));
     }
     const readiness = await probes.get(session.cwd);
+    session.turnGuardEnabled = effective.enabled;
     await writeSessionMeta({ ...session, version: 1, updatedAt: Date.now() }, hookOptions);
     const agyHookAvailable = session.hookLoadedAtOpen && status.ready;
     const { onDemandRules } = evaluatePolicies(effective, { ...session, agyHookAvailable }, sessions.profiles, readiness);
@@ -478,7 +481,12 @@ export async function handleAgentOpenBefore(
     try {
       if (sessions) {
         await ensureHydrated(sessions, hookOptions);
-        await trackSession(sessions, { ...session, hookLoadedAtOpen, startupAlwaysIds }, profiles, hookOptions);
+        await trackSession(
+          sessions,
+          { ...session, hookLoadedAtOpen, startupAlwaysIds, turnGuardEnabled: effective.enabled },
+          profiles,
+          hookOptions,
+        );
       }
       const resetRootClaim = request.reason === "create";
       if (onDemandRules.length && hookLoadedAtOpen) {

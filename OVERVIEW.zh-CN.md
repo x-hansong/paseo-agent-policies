@@ -5,7 +5,7 @@ Agent Policies（Agent 策略注入）用于按 Provider、工作区路径与主
 每当交互式 Agent 会话创建、恢复或重新打开时，插件通过 `agent.open.before` 钩子按优先级评估已配置的策略列表（匹配 Provider、工作目录过滤规则、`root-only / subagents-only / all` 会话角色，以及新建会话时的输入框覆盖开关）。命中的策略支持两种投递时机：
 
 - **启动常驻（`always`，默认）**：在服务端完成模板渲染后拼装为 `<paseo-agent-policies>` 块追加到会话启动 System Prompt。
-- **按需 Hook 注入（`on-demand`，0 启动字节）**：会话启动时不向 System Prompt 写入任何内容。插件会自动在本机独立目录 `~/.gemini/config/plugins/paseo-agent-policies/` 下发并维护伴生 Antigravity Hook 插件（`SessionStart` + `PostToolUse` + `PreInvocation`，不修改共享 `~/.gemini/config/hooks.json`），将服务端预渲染好的策略 bundle 路径通过 `PASEO_AGENT_POLICIES_SESSION_FILE` 注入 `agy acp`。仅当模型通过 `read_file` / `view_file` 读取匹配路径的技能/文件，或本轮用户输入命中触发规则（纯英文词与斜杠命令自动遵守词边界匹配，避免子串误触发）时，才在单场对话中自动注入 1 次；顶层会话原子锁会自动隔离 `agy` 内置 `invoke_subagent` 子会话，终端裸跑 `agy` 则直接毫秒级空返回。
+- **按需 Hook 注入（`on-demand`，0 启动字节）**：会话启动时不向 System Prompt 写入任何内容。插件会自动在本机独立目录 `~/.gemini/config/plugins/paseo-agent-policies/` 下发并维护伴生 Antigravity Hook 插件（`SessionStart` + `PreToolUse` + `PostToolUse` + `PreInvocation` + `Stop`，不修改共享 `~/.gemini/config/hooks.json`），将服务端预渲染好的策略 bundle 路径通过 `PASEO_AGENT_POLICIES_SESSION_FILE` 注入 `agy acp`。仅当模型通过 `read_file` / `view_file` 读取匹配路径的技能/文件，或本轮用户输入命中触发规则（纯英文词与斜杠命令自动遵守词边界匹配，避免子串误触发）时，才在单场对话中自动注入 1 次；顶层会话原子锁会自动隔离 `agy` 内置 `invoke_subagent` 子会话，同时在 Paseo 托管的 Antigravity 顶层会话中通过 `PreToolUse` 单轨互斥护栏阻止同轮混调 Paseo `create_agent`（默认 `subscribe: true`）与锁回合的原生异步工具（`invoke_subagent` / `run_workflow` / `swarm` `add`），终端裸跑 `agy` 则直接毫秒级空返回。
 
 策略模板支持三类占位符：
 
